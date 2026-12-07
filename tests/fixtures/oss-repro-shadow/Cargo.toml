@@ -1,0 +1,4 @@
+[workspace]
+members = ["crates/app"]
+exclude = ["vendor/fx_dup"]
+resolver = "2"

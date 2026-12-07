@@ -1,0 +1,7 @@
+[package]
+name = "fx_inc"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+fx_helper = { path = "../fx_helper" }
