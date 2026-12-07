@@ -283,6 +283,20 @@ impl<'a> FileVisitor<'a> {
         }
     }
 
+    /// Record a `#[cfg]` / layout-affecting `#[cfg_attr]` gate (fail-closed)
+    /// at the attribute's line. Callers still analyze the gated node as
+    /// written (flagged-but-analyzed).
+    fn record_cfg_gate(&mut self, attr: &syn::Attribute) {
+        let (line, _) = line_of(attr.path().span());
+        self.analysis.unresolved.push(UnresolvedUsage {
+            file: self.file.clone(),
+            line,
+            reason: "cfg-gated".to_string(),
+            detail: "item is #[cfg]-gated; all branches analyzed as written, gating not resolved"
+                .to_string(),
+        });
+    }
+
     /// Record a macro invocation as an analysis gap, unless it provably
     /// introduces no module dependencies (formatting, assertion, data
     /// embedding helpers from `std`).
@@ -312,29 +326,77 @@ fn line_of(span: proc_macro2::Span) -> (u32, u32) {
     (span.start().line as u32, span.start().column as u32)
 }
 
-/// True if any attribute is `#[cfg(..)]` or `#[cfg_attr(..)]`: the item is
-/// conditionally compiled, so gating is not resolved (fail-closed marker).
+/// True for a single gating attribute: `#[cfg(..)]` always gates, while
+/// `#[cfg_attr(..)]` only gates when it is layout-affecting (carries a
+/// `path = ..` assignment). A plain `#[cfg_attr(..., derive(..))]` merely
+/// enables helpers and is not gating.
+fn is_cfg_gate_attr(attr: &syn::Attribute) -> bool {
+    if attr.path().is_ident("cfg") {
+        return true;
+    }
+    if attr.path().is_ident("cfg_attr") {
+        return cfg_attr_has_path_assign(attr);
+    }
+    false
+}
+
+/// True if any attribute gates compilation (see [`is_cfg_gate_attr`]): the
+/// node is conditionally compiled, so gating is not resolved (fail-closed
+/// marker) while the node is still analyzed as written.
 fn has_cfg_gate(attrs: &[syn::Attribute]) -> bool {
-    attrs
-        .iter()
-        .any(|attr| attr.path().is_ident("cfg") || attr.path().is_ident("cfg_attr"))
+    attrs.iter().any(is_cfg_gate_attr)
+}
+
+/// Token-level scan of a token stream for the identifier `path` immediately
+/// followed by an `=` punct (recursing into delimited groups). Substring
+/// matching is wrong here: `my_path = ..` or a string literal containing
+/// `path =` must not count as a layout override.
+fn tokens_have_path_assign(tokens: &proc_macro2::TokenStream) -> bool {
+    let mut iter = tokens.clone().into_iter().peekable();
+    while let Some(token) = iter.next() {
+        match token {
+            proc_macro2::TokenTree::Ident(ident) => {
+                if ident == "path" {
+                    if let Some(proc_macro2::TokenTree::Punct(punct)) = iter.peek() {
+                        if punct.as_char() == '=' {
+                            return true;
+                        }
+                    }
+                }
+            }
+            proc_macro2::TokenTree::Group(group) => {
+                if tokens_have_path_assign(&group.stream()) {
+                    return true;
+                }
+            }
+            proc_macro2::TokenTree::Punct(_) | proc_macro2::TokenTree::Literal(_) => {}
+        }
+    }
+    false
+}
+
+/// True for `#[cfg_attr(.., path = "..")]` (token-level `path =` detection).
+/// The `cfg_attr` condition itself is not evaluated; a `path =` assignment
+/// inside `cfg_attr` is treated as a non-standard layout override.
+fn cfg_attr_has_path_assign(attr: &syn::Attribute) -> bool {
+    if !attr.path().is_ident("cfg_attr") {
+        return false;
+    }
+    match &attr.meta {
+        syn::Meta::List(list) => tokens_have_path_assign(&list.tokens),
+        _ => false,
+    }
 }
 
 /// True for `#[path = ".."]` or `#[cfg_attr(.., path = "..")]` (best-effort).
-/// The `cfg_attr` condition itself is not evaluated; any `path =` inside
-/// `cfg_attr` is treated as a non-standard layout override.
+/// The `cfg_attr` condition itself is not evaluated; a token-level `path =`
+/// inside `cfg_attr` is treated as a non-standard layout override.
 fn has_path_attr(attrs: &[syn::Attribute]) -> bool {
     attrs.iter().any(|attr| {
         if attr.path().is_ident("path") {
             matches!(attr.meta, syn::Meta::NameValue(_))
         } else if attr.path().is_ident("cfg_attr") {
-            match &attr.meta {
-                syn::Meta::List(list) => {
-                    let tokens = list.tokens.to_string();
-                    tokens.contains("path") && tokens.contains('=')
-                }
-                _ => false,
-            }
+            cfg_attr_has_path_assign(attr)
         } else {
             false
         }
@@ -363,6 +425,104 @@ fn item_attrs(item: &syn::Item) -> &[syn::Attribute] {
     }
 }
 
+/// Attributes of any `syn::ImplItem` variant (empty for verbatim).
+fn impl_item_attrs(item: &syn::ImplItem) -> &[syn::Attribute] {
+    match item {
+        syn::ImplItem::Const(item) => &item.attrs,
+        syn::ImplItem::Fn(item) => &item.attrs,
+        syn::ImplItem::Macro(item) => &item.attrs,
+        syn::ImplItem::Type(item) => &item.attrs,
+        _ => &[],
+    }
+}
+
+/// Attributes of any `syn::TraitItem` variant (empty for verbatim).
+fn trait_item_attrs(item: &syn::TraitItem) -> &[syn::Attribute] {
+    match item {
+        syn::TraitItem::Const(item) => &item.attrs,
+        syn::TraitItem::Fn(item) => &item.attrs,
+        syn::TraitItem::Macro(item) => &item.attrs,
+        syn::TraitItem::Type(item) => &item.attrs,
+        _ => &[],
+    }
+}
+
+/// Attributes of any `syn::ForeignItem` variant (empty for verbatim).
+fn foreign_item_attrs(item: &syn::ForeignItem) -> &[syn::Attribute] {
+    match item {
+        syn::ForeignItem::Fn(item) => &item.attrs,
+        syn::ForeignItem::Static(item) => &item.attrs,
+        syn::ForeignItem::Type(item) => &item.attrs,
+        syn::ForeignItem::Macro(item) => &item.attrs,
+        _ => &[],
+    }
+}
+
+/// Attributes of any `syn::Expr` variant (empty for verbatim). The statement
+/// parser pushes outer attributes on expression statements down onto the
+/// inner expression, so `visit_stmt` inspects these for gates.
+fn expr_attrs(expr: &syn::Expr) -> &[syn::Attribute] {
+    match expr {
+        syn::Expr::Array(expr) => &expr.attrs,
+        syn::Expr::Assign(expr) => &expr.attrs,
+        syn::Expr::Async(expr) => &expr.attrs,
+        syn::Expr::Await(expr) => &expr.attrs,
+        syn::Expr::Binary(expr) => &expr.attrs,
+        syn::Expr::Block(expr) => &expr.attrs,
+        syn::Expr::Break(expr) => &expr.attrs,
+        syn::Expr::Call(expr) => &expr.attrs,
+        syn::Expr::Cast(expr) => &expr.attrs,
+        syn::Expr::Closure(expr) => &expr.attrs,
+        syn::Expr::Const(expr) => &expr.attrs,
+        syn::Expr::Continue(expr) => &expr.attrs,
+        syn::Expr::Field(expr) => &expr.attrs,
+        syn::Expr::ForLoop(expr) => &expr.attrs,
+        syn::Expr::Group(expr) => &expr.attrs,
+        syn::Expr::If(expr) => &expr.attrs,
+        syn::Expr::Index(expr) => &expr.attrs,
+        syn::Expr::Infer(expr) => &expr.attrs,
+        syn::Expr::Let(expr) => &expr.attrs,
+        syn::Expr::Lit(expr) => &expr.attrs,
+        syn::Expr::Loop(expr) => &expr.attrs,
+        syn::Expr::Macro(expr) => &expr.attrs,
+        syn::Expr::Match(expr) => &expr.attrs,
+        syn::Expr::MethodCall(expr) => &expr.attrs,
+        syn::Expr::Paren(expr) => &expr.attrs,
+        syn::Expr::Path(expr) => &expr.attrs,
+        syn::Expr::Range(expr) => &expr.attrs,
+        syn::Expr::RawAddr(expr) => &expr.attrs,
+        syn::Expr::Reference(expr) => &expr.attrs,
+        syn::Expr::Repeat(expr) => &expr.attrs,
+        syn::Expr::Return(expr) => &expr.attrs,
+        syn::Expr::Struct(expr) => &expr.attrs,
+        syn::Expr::Try(expr) => &expr.attrs,
+        syn::Expr::TryBlock(expr) => &expr.attrs,
+        syn::Expr::Tuple(expr) => &expr.attrs,
+        syn::Expr::Unary(expr) => &expr.attrs,
+        syn::Expr::Unsafe(expr) => &expr.attrs,
+        syn::Expr::While(expr) => &expr.attrs,
+        syn::Expr::Yield(expr) => &expr.attrs,
+        syn::Expr::Verbatim(_) => &[],
+        _ => &[],
+    }
+}
+
+/// Attributes carrying a potential gate on a statement.
+///
+/// `Stmt::Local` (`let`) and `Stmt::Macro` carry their own attributes.
+/// `Stmt::Item` attributes live on the inner item and are reported by
+/// `visit_item`, so they are skipped here to avoid double markers.
+/// `Stmt::Expr` outer attributes are pushed down by the parser onto the
+/// inner expression, so the expression's own attributes are inspected.
+fn stmt_cfg_attrs(stmt: &syn::Stmt) -> &[syn::Attribute] {
+    match stmt {
+        syn::Stmt::Local(local) => &local.attrs,
+        syn::Stmt::Macro(stmt_macro) => &stmt_macro.attrs,
+        syn::Stmt::Item(_) => &[],
+        syn::Stmt::Expr(expr, _) => expr_attrs(expr),
+    }
+}
+
 impl<'a> Visit<'_> for FileVisitor<'a> {
     fn visit_file(&mut self, node: &syn::File) {
         // `#![cfg(..)]` at the file top gates the whole file.
@@ -370,11 +530,7 @@ impl<'a> Visit<'_> for FileVisitor<'a> {
             syn::visit::visit_file(self, node);
             return;
         }
-        if let Some(attr) = node
-            .attrs
-            .iter()
-            .find(|attr| attr.path().is_ident("cfg") || attr.path().is_ident("cfg_attr"))
-        {
+        if let Some(attr) = node.attrs.iter().find(|attr| is_cfg_gate_attr(attr)) {
             let (line, _) = line_of(attr.path().span());
             self.analysis.unresolved.push(UnresolvedUsage {
                 file: self.file.clone(),
@@ -388,21 +544,11 @@ impl<'a> Visit<'_> for FileVisitor<'a> {
     }
 
     fn visit_item(&mut self, node: &syn::Item) {
-        // `#[cfg]` / `#[cfg_attr]` on any item: record the gate (fail-closed)
-        // but still analyze the item as written (all branches analyzed).
-        if let Some(attr) = item_attrs(node)
-            .iter()
-            .find(|attr| attr.path().is_ident("cfg") || attr.path().is_ident("cfg_attr"))
-        {
-            let (line, _) = line_of(attr.path().span());
-            self.analysis.unresolved.push(UnresolvedUsage {
-                file: self.file.clone(),
-                line,
-                reason: "cfg-gated".to_string(),
-                detail:
-                    "item is #[cfg]-gated; all branches analyzed as written, gating not resolved"
-                        .to_string(),
-            });
+        // `#[cfg]` / layout-affecting `#[cfg_attr]` on any item: record the
+        // gate (fail-closed) but still analyze the item as written (all
+        // branches analyzed).
+        if let Some(attr) = item_attrs(node).iter().find(|attr| is_cfg_gate_attr(attr)) {
+            self.record_cfg_gate(attr);
         }
         syn::visit::visit_item(self, node);
     }
@@ -607,6 +753,68 @@ impl<'a> Visit<'_> for FileVisitor<'a> {
             });
         }
         syn::visit::visit_item_impl(self, node);
+    }
+
+    fn visit_impl_item(&mut self, node: &syn::ImplItem) {
+        // Gated assoc item (e.g. `#[cfg]` method): flag the gate but still
+        // analyze the item as written (flagged-but-analyzed).
+        if let Some(attr) = impl_item_attrs(node)
+            .iter()
+            .find(|attr| is_cfg_gate_attr(attr))
+        {
+            self.record_cfg_gate(attr);
+        }
+        syn::visit::visit_impl_item(self, node);
+    }
+
+    fn visit_trait_item(&mut self, node: &syn::TraitItem) {
+        // Same flagged-but-analyzed semantics as `visit_item`.
+        if let Some(attr) = trait_item_attrs(node)
+            .iter()
+            .find(|attr| is_cfg_gate_attr(attr))
+        {
+            self.record_cfg_gate(attr);
+        }
+        syn::visit::visit_trait_item(self, node);
+    }
+
+    fn visit_field(&mut self, node: &syn::Field) {
+        // Same flagged-but-analyzed semantics as `visit_item`.
+        if let Some(attr) = node.attrs.iter().find(|attr| is_cfg_gate_attr(attr)) {
+            self.record_cfg_gate(attr);
+        }
+        syn::visit::visit_field(self, node);
+    }
+
+    fn visit_variant(&mut self, node: &syn::Variant) {
+        // Same flagged-but-analyzed semantics as `visit_item`.
+        if let Some(attr) = node.attrs.iter().find(|attr| is_cfg_gate_attr(attr)) {
+            self.record_cfg_gate(attr);
+        }
+        syn::visit::visit_variant(self, node);
+    }
+
+    fn visit_foreign_item(&mut self, node: &syn::ForeignItem) {
+        // Same flagged-but-analyzed semantics as `visit_item`.
+        if let Some(attr) = foreign_item_attrs(node)
+            .iter()
+            .find(|attr| is_cfg_gate_attr(attr))
+        {
+            self.record_cfg_gate(attr);
+        }
+        syn::visit::visit_foreign_item(self, node);
+    }
+
+    fn visit_stmt(&mut self, node: &syn::Stmt) {
+        // Same flagged-but-analyzed semantics as `visit_item`. `Stmt::Item`
+        // gates are reported by `visit_item` on the inner item.
+        if let Some(attr) = stmt_cfg_attrs(node)
+            .iter()
+            .find(|attr| is_cfg_gate_attr(attr))
+        {
+            self.record_cfg_gate(attr);
+        }
+        syn::visit::visit_stmt(self, node);
     }
 }
 
@@ -840,5 +1048,202 @@ mod tests {
     fn comment_use_is_not_detected() {
         let analysis = analyze_snippet("demo", "lib.rs", "// use evil::backdoor;\nfn f() {}\n");
         assert!(analysis.module_dependencies.is_empty());
+    }
+
+    // F1 (MERGE_BLOCKER): `#[cfg]` on fine-grained nodes must emit a
+    // cfg-gated marker while inner usages are still analyzed.
+    #[test]
+    fn impl_method_cfg_is_flagged_but_analyzed() {
+        let analysis = analyze_snippet(
+            "demo",
+            "lib.rs",
+            "struct S;\nimpl S {\n    #[cfg(feature = \"x\")]\n    fn gated(&self) {\n        foo();\n    }\n}\nfn foo() {}\n",
+        );
+        assert!(
+            analysis
+                .unresolved
+                .iter()
+                .any(|item| item.reason == "cfg-gated"),
+            "{analysis:?}"
+        );
+        assert!(
+            analysis.api_usages.iter().any(|usage| usage.path == "foo"),
+            "{analysis:?}"
+        );
+    }
+
+    #[test]
+    fn trait_method_cfg_is_flagged_but_analyzed() {
+        let analysis = analyze_snippet(
+            "demo",
+            "lib.rs",
+            "trait T {\n    #[cfg(feature = \"x\")]\n    fn gated(&self) {\n        foo();\n    }\n}\nfn foo() {}\n",
+        );
+        assert!(
+            analysis
+                .unresolved
+                .iter()
+                .any(|item| item.reason == "cfg-gated"),
+            "{analysis:?}"
+        );
+        assert!(
+            analysis.api_usages.iter().any(|usage| usage.path == "foo"),
+            "{analysis:?}"
+        );
+    }
+
+    #[test]
+    fn struct_field_cfg_is_flagged() {
+        let analysis = analyze_snippet(
+            "demo",
+            "lib.rs",
+            "struct S {\n    #[cfg(feature = \"x\")]\n    gated: u32,\n    plain: u32,\n}\n",
+        );
+        assert!(
+            analysis
+                .unresolved
+                .iter()
+                .any(|item| item.reason == "cfg-gated"),
+            "{analysis:?}"
+        );
+    }
+
+    #[test]
+    fn enum_variant_cfg_is_flagged() {
+        let analysis = analyze_snippet(
+            "demo",
+            "lib.rs",
+            "enum E {\n    #[cfg(feature = \"x\")]\n    Gated,\n    Plain,\n}\n",
+        );
+        assert!(
+            analysis
+                .unresolved
+                .iter()
+                .any(|item| item.reason == "cfg-gated"),
+            "{analysis:?}"
+        );
+    }
+
+    #[test]
+    fn foreign_item_cfg_is_flagged() {
+        let analysis = analyze_snippet(
+            "demo",
+            "lib.rs",
+            "extern \"C\" {\n    #[cfg(feature = \"x\")]\n    fn ext_fn();\n}\n",
+        );
+        assert!(
+            analysis
+                .unresolved
+                .iter()
+                .any(|item| item.reason == "cfg-gated"),
+            "{analysis:?}"
+        );
+    }
+
+    #[test]
+    fn stmt_cfg_is_flagged_but_analyzed() {
+        let analysis = analyze_snippet(
+            "demo",
+            "lib.rs",
+            "fn f() {\n    #[cfg(feature = \"x\")]\n    let value = foo();\n}\nfn foo() -> u32 { 0 }\n",
+        );
+        assert!(
+            analysis
+                .unresolved
+                .iter()
+                .any(|item| item.reason == "cfg-gated"),
+            "{analysis:?}"
+        );
+        assert!(
+            analysis.api_usages.iter().any(|usage| usage.path == "foo"),
+            "{analysis:?}"
+        );
+    }
+
+    #[test]
+    fn stmt_expr_cfg_is_flagged_but_analyzed() {
+        let analysis = analyze_snippet(
+            "demo",
+            "lib.rs",
+            "fn f() {\n    #[cfg(feature = \"x\")]\n    foo();\n}\nfn foo() {}\n",
+        );
+        assert!(
+            analysis
+                .unresolved
+                .iter()
+                .any(|item| item.reason == "cfg-gated"),
+            "{analysis:?}"
+        );
+        assert!(
+            analysis.api_usages.iter().any(|usage| usage.path == "foo"),
+            "{analysis:?}"
+        );
+    }
+
+    // F2: a plain `#[cfg_attr(..., derive(..))]` is not gating and must not
+    // emit a cfg-gated marker; only `#[cfg]` and layout-affecting
+    // `#[cfg_attr(..., path = ...)]` flag.
+    #[test]
+    fn plain_cfg_attr_derive_is_not_cfg_gated() {
+        let analysis = analyze_snippet(
+            "demo",
+            "lib.rs",
+            "#[cfg_attr(feature = \"x\", derive(Debug))]\nstruct S {\n    plain: u32,\n}\n",
+        );
+        assert!(
+            !analysis
+                .unresolved
+                .iter()
+                .any(|item| item.reason == "cfg-gated"),
+            "{analysis:?}"
+        );
+    }
+
+    #[test]
+    fn cfg_attr_path_still_flags_cfg_gated() {
+        let analysis = analyze_snippet(
+            "demo",
+            "lib.rs",
+            "#[cfg_attr(feature = \"x\", path = \"other.rs\")]\nmod routed;\n",
+        );
+        assert!(
+            analysis
+                .unresolved
+                .iter()
+                .any(|item| item.reason == "cfg-gated"),
+            "{analysis:?}"
+        );
+        assert!(
+            analysis
+                .unresolved
+                .iter()
+                .any(|item| item.reason == "path-attribute"),
+            "{analysis:?}"
+        );
+    }
+
+    // F3: `cfg_attr` path detection is token-level (`path` ident followed by
+    // `=` punct), not substring matching: `my_path = ...` is not layout.
+    #[test]
+    fn cfg_attr_path_substring_is_not_layout() {
+        let analysis = analyze_snippet(
+            "demo",
+            "lib.rs",
+            "#[cfg_attr(feature = \"x\", my_path = \"other.rs\")]\nmod routed;\n",
+        );
+        assert!(
+            !analysis
+                .unresolved
+                .iter()
+                .any(|item| item.reason == "path-attribute"),
+            "{analysis:?}"
+        );
+        assert!(
+            !analysis
+                .unresolved
+                .iter()
+                .any(|item| item.reason == "cfg-gated"),
+            "{analysis:?}"
+        );
     }
 }

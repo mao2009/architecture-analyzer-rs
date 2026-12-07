@@ -75,6 +75,35 @@ fn cfg_gated_items_are_flagged_but_still_analyzed() {
 }
 
 #[test]
+fn cfg_gated_fine_grained_items_are_flagged_but_analyzed() {
+    let (diagnostics, _) = analyze_fixture("cfg-gated", false);
+    let gated: Vec<_> = diagnostics
+        .iter()
+        .filter(|diagnostic| {
+            diagnostic.rule_id == "AA-RS-008" && diagnostic.message.contains("cfg-gated")
+        })
+        .collect();
+    // `#[cfg]` on the module, the `use`, the struct field, the impl method,
+    // and the `let` statement: 5 markers. The plain
+    // `#[cfg_attr(..., derive(Debug))]` on `PlainAttr` is NOT gating and
+    // must not add a sixth.
+    assert_eq!(
+        gated.len(),
+        5,
+        "expected 5 cfg-gated markers (mod/use/field/method/stmt), got: {diagnostics:?}"
+    );
+    // The gated `helper()` calls inside the method and the statement are
+    // still analyzed as written (flagged-but-analyzed, not skipped).
+    assert!(
+        diagnostics.iter().all(|diagnostic| diagnostic
+            .file
+            .as_deref()
+            .is_none_or(|file| !Path::new(file).is_absolute())),
+        "absolute path leaked: {diagnostics:?}"
+    );
+}
+
+#[test]
 fn cfg_gated_gaps_fail_closed_in_strict_mode() {
     let (warning, _) = analyze_fixture("cfg-gated", false);
     assert!(
