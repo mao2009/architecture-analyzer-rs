@@ -1,0 +1,54 @@
+{
+  "schema_version": 1,
+  "layers": [
+    {
+      "name": "app",
+      "crates": [
+        "fx_app"
+      ]
+    },
+    {
+      "name": "core",
+      "crates": [
+        "fx_core"
+      ]
+    }
+  ],
+  "rules": {
+    "allow": [],
+    "deny": [
+      {
+        "from": "core",
+        "to": "app",
+        "reason": "core must not depend on app"
+      },
+      {
+        "from": "app",
+        "to": "core",
+        "reason": "forbid new direction after refactor"
+      }
+    ],
+    "banned_apis": [
+      {
+        "path": "std::env::set_var"
+      },
+      {
+        "path": "std::process::Command"
+      }
+    ],
+    "denied_external_crates": [
+      "openssl",
+      "curl-sys"
+    ],
+    "allowed_external_crates": [
+      "serde"
+    ],
+    "unsafe_policy": {
+      "mode": "deny"
+    }
+  },
+  "unclassified": {
+    "mode": "deny"
+  },
+  "exceptions": []
+}

@@ -358,6 +358,37 @@ fn sarif_rejects_real_violation_in_temp_copy() {
 }
 
 #[test]
+fn diff_smoke_reports_weakening_and_accepts_ok() {
+    // Lane C (R3) smoke: `diff` flags a weakening candidate (AA-RS-013)
+    // and accepts the passing pair cleanly.
+    let root = fixture("tamper-deny-deletion");
+    let trusted = root.join("trusted.contract.json");
+    let weakening = root.join("candidate.contract.json");
+    let ok = root.join("candidate-ok.contract.json");
+    let (code, stdout, _) = run(&[
+        "diff",
+        "--trusted",
+        trusted.to_str().unwrap(),
+        "--candidate",
+        weakening.to_str().unwrap(),
+        "--strict",
+    ]);
+    assert_eq!(
+        code, 1,
+        "weakening diff must exit 1 under --strict: {stdout}"
+    );
+    assert!(stdout.contains("AA-RS-013"), "{stdout}");
+    let (code, stdout, _) = run(&[
+        "diff",
+        "--trusted",
+        trusted.to_str().unwrap(),
+        "--candidate",
+        ok.to_str().unwrap(),
+    ]);
+    assert_eq!(code, 0, "passing pair must exit 0: {stdout}");
+}
+
+#[test]
 fn sarif_rejects_real_unsafe_violation_in_temp_copy() {
     // Second RED proof via source edit: inject `unsafe` into the green
     // fixture whose contract denies it. Must exit 1 with AA-RS-006.

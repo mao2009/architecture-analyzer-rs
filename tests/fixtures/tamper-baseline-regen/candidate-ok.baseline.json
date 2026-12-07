@@ -1,0 +1,9 @@
+{
+  "version": 1,
+  "entries": [
+    {
+      "rule_id": "AA-RS-001",
+      "package": "fx_app"
+    }
+  ]
+}

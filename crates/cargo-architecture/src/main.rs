@@ -64,6 +64,19 @@ enum Commands {
         #[arg(long, value_enum, default_value = "human")]
         format: Format,
     },
+    /// Diff a candidate contract against a trusted baseline (tamper-evidence, AA-RS-013).
+    Diff {
+        /// Trusted (protected) contract file.
+        #[arg(long)]
+        trusted: PathBuf,
+        /// Candidate contract file under review.
+        #[arg(long)]
+        candidate: PathBuf,
+        #[arg(long, value_enum, default_value = "human")]
+        format: Format,
+        #[arg(long, default_value_t = false)]
+        strict: bool,
+    },
 }
 
 fn main() -> ExitCode {
@@ -93,6 +106,12 @@ fn run(cli: Cli) -> Result<ExitCode, String> {
         Commands::Check { format, strict } => cmd_check(&cli, format, strict),
         Commands::Explain { format } => cmd_explain(&cli, format),
         Commands::Graph { format } => cmd_graph(&cli, format),
+        Commands::Diff {
+            trusted,
+            candidate,
+            format,
+            strict,
+        } => cmd_diff(&trusted, &candidate, format, strict),
     }
 }
 
@@ -570,4 +589,27 @@ fn cmd_graph(cli: &Cli, format: Format) -> Result<ExitCode, String> {
         }
     }
     Ok(ExitCode::SUCCESS)
+}
+
+/// Lane C (R3): trusted-vs-candidate contract diff (AA-RS-013).
+///
+/// Minimal hook: loads both files fail-closed and emits tamper diagnostics.
+/// Exit 0 = no weakening, 1 = weakening found, 2 = unresolvable inputs.
+fn cmd_diff(
+    trusted: &Path,
+    candidate: &Path,
+    format: Format,
+    strict: bool,
+) -> Result<ExitCode, String> {
+    let diagnostics =
+        architecture_analyzer::contract_diff::diff_contract_files(trusted, candidate, strict)?;
+    emit(format, &diagnostics);
+    if diagnostics
+        .iter()
+        .any(|diagnostic| diagnostic.severity == Severity::Error)
+    {
+        Ok(ExitCode::from(1))
+    } else {
+        Ok(ExitCode::SUCCESS)
+    }
 }
