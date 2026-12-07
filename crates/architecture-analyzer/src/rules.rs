@@ -8,11 +8,17 @@
 //! - AA-RS-005: disallowed external crate
 //! - AA-RS-006: unsafe usage violating `unsafe_policy`
 //! - AA-RS-008: unresolved analysis (strict mode fail-closed)
+//! - AA-RS-011: module dependency cycle (Lane D, R2; always enforced)
+//!
+//! Lane D (R2) additions: module strongly-connected-component cycle
+//! detection, exact-match exception suppression (never hiding AA-RS-008 or
+//! configuration errors), and baseline ratcheting comparison. See
+//! docs/exceptions-baseline.md.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
-use architecture_contract::Contract;
+use architecture_contract::{Baseline, BaselineEntry, Contract, Exception};
 
 use crate::cargo_graph::{CrateGraph, DependencyKind};
 use crate::diagnostic::{sort_diagnostics, Diagnostic, Precision, Severity};
@@ -25,6 +31,7 @@ pub const RULE_UNCLASSIFIED: &str = "AA-RS-004";
 pub const RULE_EXTERNAL_CRATE: &str = "AA-RS-005";
 pub const RULE_UNSAFE: &str = "AA-RS-006";
 pub const RULE_UNRESOLVED: &str = "AA-RS-008";
+pub const RULE_MODULE_CYCLE: &str = "AA-RS-011";
 
 pub struct AnalysisInput<'a> {
     pub contract: &'a Contract,
@@ -36,6 +43,9 @@ pub struct AnalysisInput<'a> {
 }
 
 /// Run all architecture rules and return deterministically ordered diagnostics.
+///
+/// Contract `exceptions` are applied last (exact match only, never hiding
+/// `AA-RS-008`): callers see only the findings that still require action.
 pub fn check(input: &AnalysisInput<'_>) -> Vec<Diagnostic> {
     let mut diagnostics = Vec::new();
     check_crate_dependencies(input, &mut diagnostics);
@@ -45,6 +55,8 @@ pub fn check(input: &AnalysisInput<'_>) -> Vec<Diagnostic> {
     check_external_crates(input, &mut diagnostics);
     check_unsafe(input, &mut diagnostics);
     check_unresolved(input, &mut diagnostics);
+    check_module_cycles(input, &mut diagnostics);
+    let mut diagnostics = apply_exceptions(&diagnostics, &input.contract.exceptions);
     sort_diagnostics(&mut diagnostics);
     diagnostics
 }
@@ -390,4 +402,307 @@ fn rel(root: &Path, path: &Path) -> String {
     path.strip_prefix(root)
         .map(|relative| relative.display().to_string())
         .unwrap_or_else(|_| path.display().to_string())
+}
+
+// Lane D (R2): module cycle detection, exception suppression, baselines.
+// Appended without touching existing rule functions.
+
+/// A finding is suppressed only when the exception matches it exactly:
+/// same rule plus equality on every location field the exception sets
+/// (`None` = no constraint on that dimension). Glob/prefix matching is
+/// deliberately unsupported so exceptions cannot silently widen.
+///
+/// Fail-closed: analysis gaps (`AA-RS-008`) are never suppressed, and
+/// configuration errors never reach here (they are `ContractError`, not
+/// diagnostics).
+pub fn apply_exceptions(diagnostics: &[Diagnostic], exceptions: &[Exception]) -> Vec<Diagnostic> {
+    diagnostics
+        .iter()
+        .filter(|diagnostic| {
+            !exceptions
+                .iter()
+                .any(|exception| exception_matches(exception, diagnostic))
+        })
+        .cloned()
+        .collect()
+}
+
+fn exception_matches(exception: &Exception, diagnostic: &Diagnostic) -> bool {
+    if exception.rule_id != diagnostic.rule_id {
+        return false;
+    }
+    if diagnostic.rule_id == RULE_UNRESOLVED {
+        return false;
+    }
+    if let Some(package) = &exception.package {
+        if diagnostic.package.as_ref() != Some(package) {
+            return false;
+        }
+    }
+    if let Some(module) = &exception.module {
+        if diagnostic.module.as_ref() != Some(module) {
+            return false;
+        }
+    }
+    if let Some(file) = &exception.file {
+        if diagnostic.file.as_ref() != Some(file) {
+            return false;
+        }
+    }
+    if let Some(line) = exception.line {
+        if diagnostic.line != Some(line) {
+            return false;
+        }
+    }
+    true
+}
+
+/// Findings not captured in the baseline: these are new and must fail the
+/// gate. A `None` entry field is a wildcard; `Some` fields (including
+/// `message`, when present) must match exactly.
+pub fn baseline_new_findings(diagnostics: &[Diagnostic], baseline: &Baseline) -> Vec<Diagnostic> {
+    diagnostics
+        .iter()
+        .filter(|diagnostic| {
+            !baseline
+                .entries
+                .iter()
+                .any(|entry| baseline_matches(entry, diagnostic))
+        })
+        .cloned()
+        .collect()
+}
+
+/// Baseline entries with no matching current finding: fixed or drifted
+/// findings to clean out of the baseline file.
+pub fn baseline_stale_entries(
+    diagnostics: &[Diagnostic],
+    baseline: &Baseline,
+) -> Vec<BaselineEntry> {
+    baseline
+        .entries
+        .iter()
+        .filter(|entry| {
+            !diagnostics
+                .iter()
+                .any(|diagnostic| baseline_matches(entry, diagnostic))
+        })
+        .cloned()
+        .collect()
+}
+
+fn baseline_matches(entry: &BaselineEntry, diagnostic: &Diagnostic) -> bool {
+    if entry.rule_id != diagnostic.rule_id {
+        return false;
+    }
+    if let Some(package) = &entry.package {
+        if diagnostic.package.as_ref() != Some(package) {
+            return false;
+        }
+    }
+    if let Some(module) = &entry.module {
+        if diagnostic.module.as_ref() != Some(module) {
+            return false;
+        }
+    }
+    if let Some(file) = &entry.file {
+        if diagnostic.file.as_ref() != Some(file) {
+            return false;
+        }
+    }
+    if let Some(line) = entry.line {
+        if diagnostic.line != Some(line) {
+            return false;
+        }
+    }
+    if let Some(message) = &entry.message {
+        if diagnostic.message != *message {
+            return false;
+        }
+    }
+    true
+}
+
+/// Detect module dependency cycles (AA-RS-011) as strongly connected
+/// components over `use`/`pub use` edges. Cargo forbids crate cycles, so
+/// design-level cycles live at module granularity, within or across crates.
+/// `mod` declarations express containment, not references, and are excluded
+/// (as in AA-RS-002). Cycles are always reported: no contract toggle, no
+/// exception target (exceptions could still name AA-RS-011 exactly, like any
+/// other suppressible rule).
+fn check_module_cycles(input: &AnalysisInput<'_>, out: &mut Vec<Diagnostic>) {
+    // Deterministic adjacency: BTreeMap/BTreeSet iteration is ordered.
+    let mut adjacency: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    // One representative (file, line, precision) per directed edge, for
+    // evidence. First sorted edge wins; sources iterate in crate order.
+    let mut edge_info: BTreeMap<(String, String), (String, u32, Precision)> = BTreeMap::new();
+    for (crate_name, analysis) in input.sources {
+        let _ = crate_name;
+        for dep in &analysis.module_dependencies {
+            if dep.kind == ModuleDepKind::ModDeclaration {
+                continue;
+            }
+            adjacency
+                .entry(dep.from_module.clone())
+                .or_default()
+                .insert(dep.to_module.clone());
+            adjacency.entry(dep.to_module.clone()).or_default();
+            edge_info
+                .entry((dep.from_module.clone(), dep.to_module.clone()))
+                .or_insert_with(|| {
+                    (
+                        rel(input.workspace_root, &dep.file),
+                        dep.line,
+                        dep.precision,
+                    )
+                });
+        }
+    }
+    for component in strongly_connected_components(&adjacency) {
+        if component.len() == 1 {
+            let node = &component[0];
+            if !adjacency
+                .get(node)
+                .is_some_and(|targets| targets.contains(node))
+            {
+                continue;
+            }
+        }
+        // Multi-node SCC, or a single node with a self-edge: a cycle.
+        let mut members = component.clone();
+        members.sort();
+        let display = members.join(" -> ");
+        let cycle = format!("{display} -> {}", members[0]);
+        // Attribute the finding to the owning crate when unambiguous.
+        let crates: BTreeSet<String> = members
+            .iter()
+            .map(|member| member.split("::").next().unwrap_or(member).to_string())
+            .collect();
+        let package = if crates.len() == 1 {
+            crates.iter().next().cloned()
+        } else {
+            None
+        };
+        // Evidence from the lexicographically-first edge inside the cycle.
+        let in_cycle = |node: &str| members.iter().any(|member| member == node);
+        let first_edge = edge_info
+            .keys()
+            .find(|(from, to)| in_cycle(from) && in_cycle(to));
+        let all_confirmed = first_edge.is_some()
+            && edge_info
+                .iter()
+                .filter(|((from, to), _)| in_cycle(from) && in_cycle(to))
+                .all(|(_, (_, _, precision))| *precision == Precision::Confirmed);
+        let mut diagnostic = Diagnostic::new(
+            RULE_MODULE_CYCLE,
+            Severity::Error,
+            format!("module dependency cycle detected: {cycle}"),
+        );
+        diagnostic.package = package;
+        diagnostic.contract_ref = Some("dependencyGraph.requireAcyclic".to_string());
+        diagnostic.evidence = Some(format!("use edges forming a cycle: {cycle}"));
+        diagnostic.precision = Some(if all_confirmed {
+            Precision::Confirmed
+        } else {
+            Precision::Potential
+        });
+        if let Some((from, to)) = first_edge {
+            if let Some((file, line, _)) = edge_info.get(&(from.clone(), to.clone())) {
+                diagnostic.file = Some(file.clone());
+                diagnostic.line = Some(*line);
+            }
+        }
+        diagnostic.hint =
+            Some("Break the cycle by moving the shared items to a lower layer module.".to_string());
+        out.push(diagnostic);
+    }
+}
+
+/// Tarjan's strongly connected components, iterative over a sorted adjacency
+/// map so output order is deterministic. Only components forming a cycle
+/// (size > 1, or a self-edge) matter to the caller.
+fn strongly_connected_components(
+    adjacency: &BTreeMap<String, BTreeSet<String>>,
+) -> Vec<Vec<String>> {
+    struct Frame<'a> {
+        node: &'a str,
+        neighbors: Vec<&'a str>,
+    }
+    let mut index_of: BTreeMap<&str, usize> = BTreeMap::new();
+    let mut lowlink: BTreeMap<&str, usize> = BTreeMap::new();
+    let mut on_stack: BTreeSet<&str> = BTreeSet::new();
+    let mut stack: Vec<&str> = Vec::new();
+    let mut components: Vec<Vec<String>> = Vec::new();
+    let mut next_index = 0usize;
+
+    for root in adjacency.keys() {
+        if index_of.contains_key(root.as_str()) {
+            continue;
+        }
+        let mut call: Vec<Frame<'_>> = vec![Frame {
+            node: root.as_str(),
+            neighbors: adjacency
+                .get(root)
+                .map(|targets| targets.iter().map(String::as_str).collect())
+                .unwrap_or_default(),
+        }];
+        index_of.insert(root.as_str(), next_index);
+        lowlink.insert(root.as_str(), next_index);
+        next_index += 1;
+        stack.push(root.as_str());
+        on_stack.insert(root.as_str());
+        let mut child_positions: Vec<usize> = vec![0];
+        while let Some(frame) = call.last_mut() {
+            let node = frame.node;
+            if child_positions.last() == Some(&frame.neighbors.len()) {
+                // Done with this node: propagate to parent and maybe emit.
+                let node_low = lowlink[node];
+                call.pop();
+                child_positions.pop();
+                if let Some(parent) = call.last() {
+                    let parent_node = parent.node;
+                    let parent_low = lowlink[parent_node];
+                    lowlink.insert(parent_node, parent_low.min(node_low));
+                }
+                if node_low == index_of[node] {
+                    let mut component = Vec::new();
+                    while let Some(member) = stack.pop() {
+                        on_stack.remove(member);
+                        component.push(member.to_string());
+                        if member == node {
+                            break;
+                        }
+                    }
+                    component.sort();
+                    components.push(component);
+                }
+                continue;
+            }
+            let position = *child_positions.last().unwrap();
+            if let Some(slot) = child_positions.last_mut() {
+                *slot = position + 1;
+            }
+            let next = frame.neighbors[position];
+            if !index_of.contains_key(next) {
+                index_of.insert(next, next_index);
+                lowlink.insert(next, next_index);
+                next_index += 1;
+                stack.push(next);
+                on_stack.insert(next);
+                call.push(Frame {
+                    node: next,
+                    neighbors: adjacency
+                        .get(next)
+                        .map(|targets| targets.iter().map(String::as_str).collect())
+                        .unwrap_or_default(),
+                });
+                child_positions.push(0);
+            } else if on_stack.contains(next) {
+                let node_low = lowlink[node];
+                lowlink.insert(node, node_low.min(index_of[next]));
+            }
+        }
+    }
+    components.sort();
+    components
 }

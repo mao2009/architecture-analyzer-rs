@@ -58,6 +58,10 @@ pub struct Contract {
     pub rules: Rules,
     #[serde(default)]
     pub unclassified: UnclassifiedPolicy,
+    /// Per-occurrence exceptions with required justification (Lane D, R2).
+    /// Exact rule + location tuples; analysis gaps are never suppressible.
+    #[serde(default)]
+    pub exceptions: Vec<Exception>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -265,6 +269,9 @@ impl Contract {
                 }
             }
         }
+        // Lane D (R2): exceptions validate in their own region below.
+        // Existing checks above are unchanged.
+        self.validate_exceptions()?;
         Ok(())
     }
 
@@ -394,5 +401,181 @@ mod tests {
     fn rejects_empty_layers() {
         let bad = r#"{"schema_version": 1, "layers": []}"#;
         assert!(Contract::from_json_str(bad).is_err());
+    }
+}
+
+// Lane D (R2): per-occurrence exceptions with required justification, and
+// the versioned baseline model. Appended without touching existing items:
+// `Contract::validate` calls `validate_exceptions` (own region) and the
+// engine suppresses only exact-match, non-gap findings.
+
+/// Schema-independent baseline format version (`architecture.baseline.json`).
+pub const BASELINE_VERSION: u32 = 1;
+
+/// A per-occurrence exception: suppresses one exact finding. Every field but
+/// `reason` narrows what is suppressed; `reason` (the justification) is
+/// required and non-empty. Exceptions never suppress analysis gaps
+/// (`AA-RS-008`) or configuration errors (those are `ContractError`, never
+/// diagnostics, so they never pass through suppression).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct Exception {
+    pub rule_id: String,
+    #[serde(default)]
+    pub package: Option<String>,
+    #[serde(default)]
+    pub module: Option<String>,
+    #[serde(default)]
+    pub file: Option<String>,
+    #[serde(default)]
+    pub line: Option<u32>,
+    pub reason: String,
+}
+
+/// A captured set of known findings used to ratchet legacy violations.
+/// Schema-independent: `{version, entries}` only.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct Baseline {
+    pub version: u32,
+    #[serde(default)]
+    pub entries: Vec<BaselineEntry>,
+}
+
+/// One captured finding. `None` fields are wildcards; `Some` fields must
+/// match exactly. `message`, when present, must equal the full message.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct BaselineEntry {
+    pub rule_id: String,
+    #[serde(default)]
+    pub package: Option<String>,
+    #[serde(default)]
+    pub module: Option<String>,
+    #[serde(default)]
+    pub file: Option<String>,
+    #[serde(default)]
+    pub line: Option<u32>,
+    #[serde(default)]
+    pub message: Option<String>,
+}
+
+impl Baseline {
+    pub fn from_json_str(text: &str) -> Result<Self, ContractError> {
+        let baseline: Self = serde_json::from_str(text).map_err(|source| ContractError::Parse {
+            path: "<input>".to_string(),
+            source,
+        })?;
+        baseline.validate()?;
+        Ok(baseline)
+    }
+
+    pub fn from_file(path: &Path) -> Result<Self, ContractError> {
+        let text = std::fs::read_to_string(path).map_err(|source| ContractError::Io {
+            path: path.display().to_string(),
+            source,
+        })?;
+        Self::from_json_str(&text).map_err(|err| match err {
+            ContractError::Parse { source, .. } => ContractError::Parse {
+                path: path.display().to_string(),
+                source,
+            },
+            other => other,
+        })
+    }
+
+    pub fn validate(&self) -> Result<(), ContractError> {
+        if self.version != BASELINE_VERSION {
+            return Err(ContractError::Invalid(format!(
+                "unsupported baseline version '{}' (expected {BASELINE_VERSION})",
+                self.version
+            )));
+        }
+        for entry in &self.entries {
+            if entry.rule_id.trim().is_empty() {
+                return Err(ContractError::Invalid(
+                    "baseline entry with empty rule_id is not allowed".to_string(),
+                ));
+            }
+        }
+        Ok(())
+    }
+}
+
+impl Contract {
+    /// Own validate region for `exceptions` (Lane D): justification is
+    /// required; every narrowing field, when present, must be non-empty.
+    /// Gap findings (`AA-RS-008`) are accepted here but never suppressed by
+    /// the engine (`apply_exceptions` skips them fail-closed).
+    fn validate_exceptions(&self) -> Result<(), ContractError> {
+        for exception in &self.exceptions {
+            if exception.rule_id.trim().is_empty() {
+                return Err(ContractError::Invalid(
+                    "exception with empty rule_id is not allowed".to_string(),
+                ));
+            }
+            if exception.reason.trim().is_empty() {
+                return Err(ContractError::Invalid(format!(
+                    "exception for '{}' has no justification (reason is required)",
+                    exception.rule_id
+                )));
+            }
+            for field in [&exception.package, &exception.module, &exception.file] {
+                if field
+                    .as_deref()
+                    .is_some_and(|value| value.trim().is_empty())
+                {
+                    return Err(ContractError::Invalid(format!(
+                        "exception for '{}' has an empty location field",
+                        exception.rule_id
+                    )));
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod lane_d_tests {
+    use super::*;
+
+    #[test]
+    fn accepts_exact_match_exception_with_reason() {
+        let contract = Contract::from_json_str(
+            r#"{
+                "schema_version": 1,
+                "layers": [{"name": "a", "crates": ["fx_a"]}],
+                "rules": {"unsafe_policy": {"mode": "warn"}},
+                "exceptions": [{
+                    "rule_id": "AA-RS-001",
+                    "package": "fx_a",
+                    "reason": "Migration shim, remove by 2026-Q3."
+                }]
+            }"#,
+        )
+        .unwrap();
+        assert_eq!(contract.exceptions.len(), 1);
+    }
+
+    #[test]
+    fn rejects_exception_without_justification() {
+        for reason in ["", "   "] {
+            let text = format!(
+                r#"{{
+                    "schema_version": 1,
+                    "layers": [{{"name": "a", "crates": ["fx_a"]}}],
+                    "rules": {{"unsafe_policy": {{"mode": "warn"}}}},
+                    "exceptions": [{{"rule_id": "AA-RS-001", "reason": "{reason}"}}]
+                }}"#
+            );
+            assert!(Contract::from_json_str(&text).is_err(), "reason={reason:?}");
+        }
+    }
+
+    #[test]
+    fn rejects_unknown_baseline_version() {
+        let baseline = Baseline::from_json_str(r#"{"version": 99, "entries": []}"#);
+        assert!(baseline.is_err());
     }
 }

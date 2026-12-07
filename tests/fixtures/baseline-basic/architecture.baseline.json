@@ -1,0 +1,12 @@
+{
+  "version": 1,
+  "entries": [
+    { "rule_id": "AA-RS-001", "package": "fx_ui" },
+    {
+      "rule_id": "AA-RS-002",
+      "package": "fx_ui",
+      "module": "fx_ui",
+      "file": "crates/fx_ui/src/lib.rs"
+    }
+  ]
+}

@@ -181,6 +181,9 @@ fn emitted_files_are_workspace_relative() {
         "unclassified",
         "unresolved",
         "kinds",
+        "cycles-basic",
+        "exceptions-basic",
+        "baseline-basic",
     ] {
         for diagnostic in analyze_fixture(name, false) {
             if let Some(file) = diagnostic.file {
@@ -309,6 +312,141 @@ fn external_crate_lists_are_enforced() {
             .iter()
             .filter(|diagnostic| diagnostic.rule_id == "AA-RS-005")
             .count(),
+        1,
+        "{diagnostics:?}"
+    );
+}
+
+// Lane D (R2) tests: module cycles (AA-RS-011), per-occurrence exceptions
+// with required justification, and baseline ratcheting.
+
+#[test]
+fn module_cycle_is_reported() {
+    // `fx_cycle::a` <-> `fx_cycle::b` form a two-module dependency cycle.
+    // Same-layer edges are allowed, so the only error must be the cycle.
+    let diagnostics = analyze_fixture("cycles-basic", false);
+    let cycles: Vec<_> = diagnostics
+        .iter()
+        .filter(|diagnostic| {
+            diagnostic.rule_id == "AA-RS-011" && diagnostic.severity == Severity::Error
+        })
+        .collect();
+    assert_eq!(cycles.len(), 1, "{diagnostics:?}");
+    assert!(
+        cycles[0].message.contains("fx_cycle::a") && cycles[0].message.contains("fx_cycle::b"),
+        "{diagnostics:?}"
+    );
+}
+
+#[test]
+fn exception_exact_match_suppresses_only_the_matching_finding() {
+    // The fixture contract carries one exception for the AA-RS-002 finding;
+    // the AA-RS-001 crate-edge finding for the same dependency must survive.
+    let diagnostics = analyze_fixture("exceptions-basic", false);
+    assert!(
+        !diagnostics
+            .iter()
+            .any(|diagnostic| diagnostic.rule_id == "AA-RS-002"
+                && diagnostic.severity == Severity::Error),
+        "exact-match exception must suppress AA-RS-002: {diagnostics:?}"
+    );
+    assert!(
+        has_error(&diagnostics, "AA-RS-001"),
+        "AA-RS-001 must survive an AA-RS-002-only exception: {diagnostics:?}"
+    );
+}
+
+#[test]
+fn exception_requires_a_justification() {
+    let bad = r#"{
+        "schema_version": 1,
+        "layers": [
+            { "name": "db", "crates": ["fx_db"] },
+            { "name": "ui", "crates": ["fx_ui"] }
+        ],
+        "rules": { "allow": [] },
+        "unclassified": { "mode": "deny" },
+        "exceptions": [{ "rule_id": "AA-RS-001", "reason": "   " }]
+    }"#;
+    assert!(
+        Contract::from_json_str(bad).is_err(),
+        "exceptions without a justification must be rejected"
+    );
+}
+
+#[test]
+fn exception_never_hides_unresolved_findings() {
+    use architecture_analyzer::diagnostic::Precision;
+    use architecture_contract::Exception;
+
+    let diagnostics = vec![Diagnostic {
+        rule_id: "AA-RS-008".to_string(),
+        severity: Severity::Warning,
+        message: "analysis of 'x' is incomplete (macro-expansion); absence of findings here is not proof of conformance".to_string(),
+        package: Some("fx_glob".to_string()),
+        module: None,
+        file: Some("crates/fx_glob/src/lib.rs".to_string()),
+        line: Some(1),
+        column: None,
+        contract_ref: None,
+        evidence: None,
+        precision: Some(Precision::Unresolved),
+        hint: None,
+    }];
+    let exceptions = vec![Exception {
+        rule_id: "AA-RS-008".to_string(),
+        package: Some("fx_glob".to_string()),
+        module: None,
+        file: None,
+        line: None,
+        reason: "trying to hide a gap (must never work)".to_string(),
+    }];
+    let kept = rules::apply_exceptions(&diagnostics, &exceptions);
+    assert_eq!(
+        kept.len(),
+        1,
+        "AA-RS-008 must never be suppressed: {kept:?}"
+    );
+}
+
+#[test]
+fn baseline_compare_ratchets_legacy_findings() {
+    use architecture_contract::Baseline;
+
+    let diagnostics = analyze_fixture("baseline-basic", false);
+    assert!(has_error(&diagnostics, "AA-RS-001"), "{diagnostics:?}");
+    let path = fixture("baseline-basic").join("architecture.baseline.json");
+    let baseline = Baseline::from_file(&path)
+        .unwrap_or_else(|error| panic!("baseline-basic: invalid baseline: {error}"));
+    // Every current finding is captured in the baseline: nothing new.
+    assert!(
+        rules::baseline_new_findings(&diagnostics, &baseline).is_empty(),
+        "{diagnostics:?}"
+    );
+    // An empty baseline surfaces every finding as new.
+    let empty = Baseline {
+        version: architecture_contract::BASELINE_VERSION,
+        entries: Vec::new(),
+    };
+    assert_eq!(
+        rules::baseline_new_findings(&diagnostics, &empty).len(),
+        diagnostics.len(),
+        "{diagnostics:?}"
+    );
+    // A stale entry (no matching finding) is reported for cleanup.
+    let mut stale_baseline = baseline.clone();
+    stale_baseline
+        .entries
+        .push(architecture_contract::BaselineEntry {
+            rule_id: "AA-RS-003".to_string(),
+            package: None,
+            module: None,
+            file: None,
+            line: None,
+            message: None,
+        });
+    assert_eq!(
+        rules::baseline_stale_entries(&diagnostics, &stale_baseline).len(),
         1,
         "{diagnostics:?}"
     );
