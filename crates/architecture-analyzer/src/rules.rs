@@ -31,6 +31,10 @@ pub const RULE_UNCLASSIFIED: &str = "AA-RS-004";
 pub const RULE_EXTERNAL_CRATE: &str = "AA-RS-005";
 pub const RULE_UNSAFE: &str = "AA-RS-006";
 pub const RULE_UNRESOLVED: &str = "AA-RS-008";
+/// Dead-exception lint (Lane D, R2): an `exceptions[]` entry that matches
+/// no current finding. Warning by default, error under `--strict` (mirrors
+/// drift-010 severity semantics).
+pub const RULE_UNUSED_EXCEPTION: &str = "AA-RS-009";
 pub const RULE_MODULE_CYCLE: &str = "AA-RS-011";
 
 pub struct AnalysisInput<'a> {
@@ -56,7 +60,30 @@ pub fn check(input: &AnalysisInput<'_>) -> Vec<Diagnostic> {
     check_unsafe(input, &mut diagnostics);
     check_unresolved(input, &mut diagnostics);
     check_module_cycles(input, &mut diagnostics);
+    let unused = unused_exceptions(&diagnostics, &input.contract.exceptions);
     let mut diagnostics = apply_exceptions(&diagnostics, &input.contract.exceptions);
+    for exception in unused {
+        let mut diagnostic = Diagnostic::new(
+            RULE_UNUSED_EXCEPTION,
+            if input.strict {
+                Severity::Error
+            } else {
+                Severity::Warning
+            },
+            format!(
+                "exception for '{}' matches no current finding (remove it or narrow the scope)",
+                exception.rule_id
+            ),
+        );
+        diagnostic.package = exception.package.clone();
+        diagnostic.module = exception.module.clone();
+        diagnostic.file = exception.file.clone();
+        diagnostic.line = exception.line;
+        diagnostic.contract_ref = Some("exceptions".to_string());
+        diagnostic.hint =
+            Some("Remove the stale exception or update its location fields.".to_string());
+        diagnostics.push(diagnostic);
+    }
     sort_diagnostics(&mut diagnostics);
     diagnostics
 }
@@ -399,9 +426,13 @@ fn check_unresolved(input: &AnalysisInput<'_>, out: &mut Vec<Diagnostic>) {
 /// across machines. Falls back to the absolute path when outside the root
 /// (defensive: sources always live under it).
 fn rel(root: &Path, path: &Path) -> String {
-    path.strip_prefix(root)
+    let raw = path
+        .strip_prefix(root)
         .map(|relative| relative.display().to_string())
-        .unwrap_or_else(|_| path.display().to_string())
+        .unwrap_or_else(|_| path.display().to_string());
+    // Windows `display()` emits `\\`; diagnostics must stay portable and
+    // reproducible, so normalize to forward slashes.
+    raw.replace('\\', "/")
 }
 
 // Lane D (R2): module cycle detection, exception suppression, baselines.
@@ -422,6 +453,21 @@ pub fn apply_exceptions(diagnostics: &[Diagnostic], exceptions: &[Exception]) ->
             !exceptions
                 .iter()
                 .any(|exception| exception_matches(exception, diagnostic))
+        })
+        .cloned()
+        .collect()
+}
+
+/// Exceptions that match no current finding: dead policy to clean up.
+/// Callers gate on this being empty; `check()` reports each entry as
+/// `AA-RS-009` (Warning default, Error under strict).
+pub fn unused_exceptions(diagnostics: &[Diagnostic], exceptions: &[Exception]) -> Vec<Exception> {
+    exceptions
+        .iter()
+        .filter(|exception| {
+            !diagnostics
+                .iter()
+                .any(|diagnostic| exception_matches(exception, diagnostic))
         })
         .cloned()
         .collect()
@@ -459,7 +505,9 @@ fn exception_matches(exception: &Exception, diagnostic: &Diagnostic) -> bool {
 
 /// Findings not captured in the baseline: these are new and must fail the
 /// gate. A `None` entry field is a wildcard; `Some` fields (including
-/// `message`, when present) must match exactly.
+/// `message`, when present) must match exactly. `AA-RS-008` never matches
+/// (fail-closed). For reliable ratcheting, scope entries with `file` and
+/// (`line` or `message`); package-only entries over-suppress.
 pub fn baseline_new_findings(diagnostics: &[Diagnostic], baseline: &Baseline) -> Vec<Diagnostic> {
     diagnostics
         .iter()
@@ -474,7 +522,8 @@ pub fn baseline_new_findings(diagnostics: &[Diagnostic], baseline: &Baseline) ->
 }
 
 /// Baseline entries with no matching current finding: fixed or drifted
-/// findings to clean out of the baseline file.
+/// findings to clean out of the baseline file. `AA-RS-008` entries never
+/// match, so they always report as stale (fail-closed).
 pub fn baseline_stale_entries(
     diagnostics: &[Diagnostic],
     baseline: &Baseline,
@@ -492,6 +541,12 @@ pub fn baseline_stale_entries(
 }
 
 fn baseline_matches(entry: &BaselineEntry, diagnostic: &Diagnostic) -> bool {
+    // Fail-closed like `exception_matches`: analysis gaps are never
+    // suppressible, so baseline entries NEVER match unresolved diagnostics
+    // on either side.
+    if entry.rule_id == RULE_UNRESOLVED || diagnostic.rule_id == RULE_UNRESOLVED {
+        return false;
+    }
     if entry.rule_id != diagnostic.rule_id {
         return false;
     }
@@ -705,4 +760,22 @@ fn strongly_connected_components(
     }
     components.sort();
     components
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rel_uses_forward_slashes_for_portability() {
+        // F-05: Windows `display()` emits `\`; diagnostics must stay
+        // portable, so `rel()` normalizes to forward slashes.
+        let root = Path::new("/ws");
+        let with_backslash = Path::new("/ws/a\\b");
+        let out = rel(root, with_backslash);
+        assert!(!out.contains('\\'), "backslash leaked: {out}");
+        assert_eq!(out, "a/b");
+        let nested = Path::new("/ws/crates/fx_a/src/lib.rs");
+        assert_eq!(rel(root, nested), "crates/fx_a/src/lib.rs");
+    }
 }

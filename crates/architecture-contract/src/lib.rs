@@ -412,11 +412,29 @@ mod tests {
 /// Schema-independent baseline format version (`architecture.baseline.json`).
 pub const BASELINE_VERSION: u32 = 1;
 
+/// Rule IDs that `exceptions[].rule_id` may name. Unknown IDs are rejected
+/// at load (fail-closed) so typos cannot silently become dead config.
+/// `AA-RS-008` is listed as known but rejected separately: gaps are never
+/// suppressible, so such an exception could never match.
+pub const KNOWN_RULE_IDS: &[&str] = &[
+    "AA-RS-001",
+    "AA-RS-002",
+    "AA-RS-003",
+    "AA-RS-004",
+    "AA-RS-005",
+    "AA-RS-006",
+    "AA-RS-008",
+    "AA-RS-009",
+    "AA-RS-010",
+    "AA-RS-011",
+];
+
 /// A per-occurrence exception: suppresses one exact finding. Every field but
 /// `reason` narrows what is suppressed; `reason` (the justification) is
-/// required and non-empty. Exceptions never suppress analysis gaps
-/// (`AA-RS-008`) or configuration errors (those are `ContractError`, never
-/// diagnostics, so they never pass through suppression).
+/// required and non-empty. `AA-RS-008` exceptions are rejected at load
+/// (fail-closed) and never suppress gaps; configuration errors are
+/// `ContractError`, never diagnostics, so they never pass through suppression.
+/// Suppression granularity is the whole line (`file` + `line` covers all columns).
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct Exception {
@@ -444,6 +462,8 @@ pub struct Baseline {
 
 /// One captured finding. `None` fields are wildcards; `Some` fields must
 /// match exactly. `message`, when present, must equal the full message.
+/// `AA-RS-008` entries never match (fail-closed); scope entries with `file`
+/// and (`line` or `message`) for reliable ratcheting (whole-line granularity).
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct BaselineEntry {
@@ -497,6 +517,17 @@ impl Baseline {
                     "baseline entry with empty rule_id is not allowed".to_string(),
                 ));
             }
+            for field in [&entry.package, &entry.module, &entry.file, &entry.message] {
+                if field
+                    .as_deref()
+                    .is_some_and(|value| value.trim().is_empty())
+                {
+                    return Err(ContractError::Invalid(format!(
+                        "baseline entry for '{}' has an empty location field",
+                        entry.rule_id
+                    )));
+                }
+            }
         }
         Ok(())
     }
@@ -505,14 +536,29 @@ impl Baseline {
 impl Contract {
     /// Own validate region for `exceptions` (Lane D): justification is
     /// required; every narrowing field, when present, must be non-empty.
-    /// Gap findings (`AA-RS-008`) are accepted here but never suppressed by
-    /// the engine (`apply_exceptions` skips them fail-closed).
+    /// Gap findings (`AA-RS-008`) are rejected here fail-closed: they are
+    /// never suppressed by the engine, so such an exception could never
+    /// match. Unknown rule IDs are likewise rejected so typos cannot
+    /// silently become dead config.
     fn validate_exceptions(&self) -> Result<(), ContractError> {
         for exception in &self.exceptions {
             if exception.rule_id.trim().is_empty() {
                 return Err(ContractError::Invalid(
                     "exception with empty rule_id is not allowed".to_string(),
                 ));
+            }
+            if exception.rule_id == "AA-RS-008" {
+                return Err(ContractError::Invalid(format!(
+                    "exception for '{}' is not allowed: analysis gaps are never suppressible",
+                    exception.rule_id
+                )));
+            }
+            if !KNOWN_RULE_IDS.contains(&exception.rule_id.as_str()) {
+                return Err(ContractError::Invalid(format!(
+                    "exception references unknown rule '{}' (expected one of {})",
+                    exception.rule_id,
+                    KNOWN_RULE_IDS.join(", ")
+                )));
             }
             if exception.reason.trim().is_empty() {
                 return Err(ContractError::Invalid(format!(
@@ -577,5 +623,84 @@ mod lane_d_tests {
     fn rejects_unknown_baseline_version() {
         let baseline = Baseline::from_json_str(r#"{"version": 99, "entries": []}"#);
         assert!(baseline.is_err());
+    }
+
+    #[test]
+    fn rejects_aa_rs_008_exception_fail_closed() {
+        // F-02: AA-RS-008 gaps are never suppressible, so accepting such an
+        // exception would be dead config. Reject at load (fail-closed).
+        let text = r#"{
+            "schema_version": 1,
+            "layers": [{"name": "a", "crates": ["fx_a"]}],
+            "rules": {"unsafe_policy": {"mode": "warn"}},
+            "exceptions": [{"rule_id": "AA-RS-008", "reason": "gap"}]
+        }"#;
+        let err = Contract::from_json_str(text).unwrap_err().to_string();
+        assert!(
+            err.contains("AA-RS-008"),
+            "error must name the rejected rule: {err}"
+        );
+    }
+
+    #[test]
+    fn rejects_unknown_rule_id_exception() {
+        // F-03: unknown rule IDs would load silently as dead exceptions.
+        let text = r#"{
+            "schema_version": 1,
+            "layers": [{"name": "a", "crates": ["fx_a"]}],
+            "rules": {"unsafe_policy": {"mode": "warn"}},
+            "exceptions": [{"rule_id": "AA-RS-999", "reason": "typo"}]
+        }"#;
+        let err = Contract::from_json_str(text).unwrap_err().to_string();
+        assert!(
+            err.contains("AA-RS-999"),
+            "error must name the unknown rule: {err}"
+        );
+    }
+
+    #[test]
+    fn accepts_known_rule_ids_including_drift_lints() {
+        // Known set: AA-RS-001/002/003/004/005/006/008/009/010/011.
+        // AA-RS-008 is rejected separately (never suppressible), so it is
+        // absent here; every other known ID must load.
+        for rule in [
+            "AA-RS-001",
+            "AA-RS-002",
+            "AA-RS-003",
+            "AA-RS-004",
+            "AA-RS-005",
+            "AA-RS-006",
+            "AA-RS-009",
+            "AA-RS-010",
+            "AA-RS-011",
+        ] {
+            let text = format!(
+                r#"{{
+                    "schema_version": 1,
+                    "layers": [{{"name": "a", "crates": ["fx_a"]}}],
+                    "rules": {{"unsafe_policy": {{"mode": "warn"}}}},
+                    "exceptions": [{{"rule_id": "{rule}", "reason": "reviewed"}}]
+                }}"#
+            );
+            assert!(
+                Contract::from_json_str(&text).is_ok(),
+                "known rule {rule} must be accepted"
+            );
+        }
+    }
+
+    #[test]
+    fn rejects_empty_baseline_location_fields() {
+        // F-07: mirror the exception non-empty checks for baseline entries.
+        for field in ["package", "module", "file", "message"] {
+            let entry = format!(r#""{field}": "   ""#);
+            let text = "{\"version\": 1, \"entries\": [{\"rule_id\": \"AA-RS-001\", ".to_string()
+                + &entry
+                + "}]}";
+            assert!(
+                Baseline::from_json_str(&text).is_err(),
+                "baseline entry with empty {field} must be rejected"
+            );
+        }
     }
 }

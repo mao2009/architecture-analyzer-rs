@@ -21,21 +21,32 @@ the `architecture.baseline.json` ratchet for legacy violations.
   and record the justification. Empty or whitespace-only reasons are rejected
   at contract load (fail-closed): an exception without a reviewable reason is
   a configuration error (exit code 2), not a silent pass.
+- `rule_id` must name a known rule (`AA-RS-001/002/003/004/005/006/008/009/
+  010/011`); unknown IDs are rejected at load so typos cannot silently become
+  dead config. `AA-RS-008` is rejected outright: gaps are never suppressible,
+  so such an exception could never match.
 - `package` / `module` / `file` / `line` narrow the suppression. Every field
   that is present must match **exactly** — no globs, no prefixes, no
   substring matching. Absent fields are wildcards, so `{rule_id, reason}`
   alone suppresses every finding of that rule (use sparingly; prefer exact
   locations so the exception stops applying once the code moves).
 - `file` is the workspace-relative path exactly as reported in diagnostics
-  (e.g. `crates/fx_ui/src/lib.rs`), never an absolute path.
+  (e.g. `crates/fx_ui/src/lib.rs`), never an absolute path. Paths use forward
+  slashes on all platforms. Suppression granularity is the whole line: `file`
+  + `line` suppresses every finding on that line regardless of column
+  (neither exceptions nor baseline entries carry a column field).
+- Dead exceptions are reported as `AA-RS-009` by `check()`: Warning by
+  default, Error under `--strict` (same severity rule as drift-010). Use
+  `rules::unused_exceptions(diagnostics, exceptions)` to list entries that
+  match no current finding, then remove or narrow them.
 
 ### What exceptions can never hide
 
-- **Analysis gaps (`AA-RS-008`).** Even an exception naming `AA-RS-008` with
-  otherwise matching fields does not suppress the finding — neither in
-  default mode (warning) nor under `--strict` (error). Absence of evidence
-  is not evidence of absence; gaps stay visible. There is no contract flag
-  to change this.
+- **Analysis gaps (`AA-RS-008`).** Exceptions naming `AA-RS-008` are rejected
+  at contract load (fail-closed), and the matcher would refuse them anyway —
+  neither in default mode (warning) nor under `--strict` (error) can a gap be
+  suppressed. Absence of evidence is not evidence of absence; gaps stay
+  visible. There is no contract flag to change this.
 - **Configuration errors.** Unknown fields, unknown schema versions, invalid
   globs, dangling layer references, and invalid exceptions themselves are
   `ContractError` at load time (exit code 2). They are not diagnostics, so
@@ -61,7 +72,7 @@ excepted exactly like any other suppressible rule.
 
 Precision is `CONFIRMED` when every edge of the cycle is syntactically
 resolved, `POTENTIAL` when any edge is approximate (e.g. through a glob
-import).
+import). Precision is pessimistic: a single approximate edge downgrades the whole cycle to `POTENTIAL`.
 
 ## Baseline (`architecture.baseline.json`)
 
@@ -85,9 +96,20 @@ The format is schema-independent — `{version, entries}` only:
 ```
 
 - `version` must be `1`; anything else is a load error (fail-closed).
+  Empty or whitespace-only `package` / `module` / `file` / `message` fields are
+  likewise rejected, mirroring the exception non-empty checks.
 - Matching follows the same exact-match rule as exceptions: entry fields
   that are present must equal the finding's fields; absent fields match
   anything. `message`, when present, must equal the full diagnostic message.
+  Baseline entries NEVER match `AA-RS-008` on either side (fail-closed, like
+  exceptions): a matching entry still surfaces the gap as new and shows up as
+  stale, so gaps cannot be ratcheted away.
+- Minimum scoping for reliable ratcheting: include `file` and (`line` or
+  `message`). A `package`-only entry suppresses every current and future
+  finding of that rule in the package, so a moved or new violation is
+  silently hidden (wildcard over-suppression); scoped entries fail the gate
+  as soon as the finding moves file/line or the message changes.
+  Suppression granularity is the whole line (`file` + `line` covers all columns).
 - Library API (`architecture_analyzer::rules`):
   - `baseline_new_findings(diagnostics, baseline)` — findings with no
     matching entry. Gate on this being empty.

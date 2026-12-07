@@ -451,3 +451,190 @@ fn baseline_compare_ratchets_legacy_findings() {
         "{diagnostics:?}"
     );
 }
+
+#[test]
+fn baseline_never_matches_unresolved_findings() {
+    // F-01: mirror the AA-RS-008 exception guard so baseline entries NEVER
+    // match unresolved diagnostics, on either side.
+    use architecture_analyzer::diagnostic::Precision;
+    use architecture_contract::{Baseline, BaselineEntry};
+
+    let diagnostic = Diagnostic {
+        rule_id: "AA-RS-008".to_string(),
+        severity: Severity::Warning,
+        message: "analysis of 'x' is incomplete (test)".to_string(),
+        package: Some("fx_a".to_string()),
+        module: None,
+        file: Some("crates/fx_a/src/lib.rs".to_string()),
+        line: Some(1),
+        column: None,
+        contract_ref: None,
+        evidence: None,
+        precision: Some(Precision::Unresolved),
+        hint: None,
+    };
+    let baseline = Baseline {
+        version: architecture_contract::BASELINE_VERSION,
+        entries: vec![BaselineEntry {
+            rule_id: "AA-RS-008".to_string(),
+            package: Some("fx_a".to_string()),
+            module: None,
+            file: Some("crates/fx_a/src/lib.rs".to_string()),
+            line: Some(1),
+            message: None,
+        }],
+    };
+    // Even an exactly matching entry must not suppress the gap: it is new.
+    assert_eq!(
+        rules::baseline_new_findings(std::slice::from_ref(&diagnostic), &baseline).len(),
+        1,
+        "matching AA-RS-008 baseline must still surface as new"
+    );
+    // Symmetrically, the entry is stale because it matches nothing.
+    assert_eq!(
+        rules::baseline_stale_entries(&[diagnostic], &baseline).len(),
+        1,
+        "AA-RS-008 baseline entry must never match"
+    );
+}
+
+#[test]
+fn unused_exceptions_return_non_matching_entries() {
+    // F-03: dead exceptions must be observable.
+    use architecture_contract::Exception;
+
+    let diagnostics = vec![Diagnostic::new("AA-RS-001", Severity::Error, "dep")];
+    let matching = Exception {
+        rule_id: "AA-RS-001".to_string(),
+        package: None,
+        module: None,
+        file: None,
+        line: None,
+        reason: "matches everything of this rule".to_string(),
+    };
+    let dead = Exception {
+        rule_id: "AA-RS-003".to_string(),
+        package: None,
+        module: None,
+        file: None,
+        line: None,
+        reason: "matches nothing".to_string(),
+    };
+    let unused = rules::unused_exceptions(&diagnostics, &[matching.clone(), dead.clone()]);
+    assert_eq!(unused, vec![dead], "only the non-matching entry is unused");
+}
+
+#[test]
+fn check_reports_unused_exceptions_as_drift_warning_or_strict_error() {
+    // F-03: wire unused exceptions into check() as AA-RS-009, mirroring
+    // drift-010 semantics (Warning default, Error under strict).
+    use architecture_analyzer::cargo_graph::{CrateGraph, CrateNode};
+
+    let contract = Contract::from_json_str(
+        r#"{
+            "schema_version": 1,
+            "layers": [{"name": "app", "crates": ["fx_app"]}],
+            "rules": {"unsafe_policy": {"mode": "warn"}},
+            "unclassified": {"mode": "allow"},
+            "exceptions": [{"rule_id": "AA-RS-001", "reason": "stale, matches nothing"}]
+        }"#,
+    )
+    .unwrap();
+    let mut graph = CrateGraph::default();
+    graph.nodes.insert(
+        "fx_app".to_string(),
+        CrateNode {
+            name: "fx_app".to_string(),
+            package_name: "fx_app".to_string(),
+            manifest_path: PathBuf::from("fx_app/Cargo.toml"),
+            is_workspace_member: true,
+            is_external: false,
+        },
+    );
+    let sources = BTreeMap::new();
+    let root = PathBuf::from(".");
+    let input = AnalysisInput {
+        contract: &contract,
+        graph: &graph,
+        sources: &sources,
+        workspace_root: &root,
+        strict: false,
+    };
+    let diagnostics = rules::check(&input);
+    let unused: Vec<_> = diagnostics
+        .iter()
+        .filter(|diagnostic| diagnostic.rule_id == "AA-RS-009")
+        .collect();
+    assert_eq!(
+        unused.len(),
+        1,
+        "dead exception must be reported: {diagnostics:?}"
+    );
+    assert_eq!(unused[0].severity, Severity::Warning, "{diagnostics:?}");
+
+    let input = AnalysisInput {
+        contract: &contract,
+        graph: &graph,
+        sources: &sources,
+        workspace_root: &root,
+        strict: true,
+    };
+    let diagnostics = rules::check(&input);
+    let unused: Vec<_> = diagnostics
+        .iter()
+        .filter(|diagnostic| diagnostic.rule_id == "AA-RS-009")
+        .collect();
+    assert_eq!(unused.len(), 1, "{diagnostics:?}");
+    assert_eq!(unused[0].severity, Severity::Error, "{diagnostics:?}");
+}
+
+#[test]
+fn baseline_scoped_entries_distinguish_file_and_line() {
+    // F-04: guard against wildcard over-suppression. A scoped entry must not
+    // hide a finding that moved to a different file/line.
+    use architecture_contract::{Baseline, BaselineEntry};
+
+    let diagnostic = Diagnostic {
+        rule_id: "AA-RS-002".to_string(),
+        severity: Severity::Error,
+        message: "module 'fx_ui' must not depend on 'fx_db'".to_string(),
+        package: Some("fx_ui".to_string()),
+        module: Some("fx_ui".to_string()),
+        file: Some("crates/fx_ui/src/lib.rs".to_string()),
+        line: Some(7),
+        column: None,
+        contract_ref: None,
+        evidence: None,
+        precision: None,
+        hint: None,
+    };
+    let baseline = Baseline {
+        version: architecture_contract::BASELINE_VERSION,
+        entries: vec![BaselineEntry {
+            rule_id: diagnostic.rule_id.clone(),
+            package: diagnostic.package.clone(),
+            module: diagnostic.module.clone(),
+            file: diagnostic.file.clone(),
+            line: diagnostic.line,
+            message: None,
+        }],
+    };
+    assert!(
+        rules::baseline_new_findings(std::slice::from_ref(&diagnostic), &baseline).is_empty(),
+        "exact scoped entry must match"
+    );
+    let mut moved_file = diagnostic.clone();
+    moved_file.file = Some("crates/fx_ui/src/moved.rs".to_string());
+    assert_eq!(
+        rules::baseline_new_findings(&[moved_file], &baseline).len(),
+        1,
+        "changed file must surface as new"
+    );
+    let mut moved_line = diagnostic.clone();
+    moved_line.line = Some(8);
+    assert_eq!(
+        rules::baseline_new_findings(&[moved_line], &baseline).len(),
+        1,
+        "changed line must surface as new"
+    );
+}
