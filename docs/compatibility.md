@@ -12,7 +12,7 @@ what remains open.
 target graph:
 
 ```sh
-REPO_ROOT=$PWD rustc --edition 2021 --test tests/compat.rs -o /tmp/compat && /tmp/compat
+COMPAT_REPO_ROOT=$PWD rustc --edition 2021 --test tests/compat.rs -o /tmp/compat && /tmp/compat
 ```
 
 (`cargo test --workspace` does not discover it: the workspace root is a
@@ -30,7 +30,8 @@ GREEN state (fixtures present): 8 passed / 0 failed.
 | `tests/fixtures/case-sensitive` | Mixed-case modules (`BaseApi`, `FeatureBox`) classified against exact-case layer patterns | exit 1, `AA-RS-002`, no `AA-RS-004` |
 | `tests/fixtures/deep-nesting` | 5-level `mod.rs` nesting, finding at `a/b/c/d/e/leaf.rs` | exit 1, `AA-RS-003` with full leaf path |
 
-Each fixture ships a committed `Cargo.lock` (repo convention) and is copied
+Each fixture is lockfile-free by repo convention
+(`tests/fixtures/**/Cargo.lock` in `.gitignore`) and is copied
 to a temp dir before every run, so the committed tree is never mutated.
 
 CRLF coverage is generated at test time (`crlf_sources_match_lf_sources`
@@ -57,7 +58,8 @@ additionally asserts no absolute checkout path leaks into JSON output.
 
 - `cargo package --list -p <crate>` passes for all three crates
   (asserted in-suite).
-- `cargo publish --dry-run`: `architecture-contract` passes;
+- Manual snapshot (2026-12-07, rustc 1.100.1 / cargo 1.100.1):
+  `cargo publish --dry-run`: `architecture-contract` passes;
   `architecture-analyzer` and `cargo-architecture` fail with
   "all dependencies must have a version requirement specified ...
   `architecture-contract` / `architecture-analyzer` does not specify a

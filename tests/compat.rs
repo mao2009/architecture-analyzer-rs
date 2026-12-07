@@ -11,12 +11,13 @@
 //! `rustc --test` outside of a Cargo target graph:
 //!
 //! ```sh
-//! REPO_ROOT=$PWD rustc --edition 2021 --test tests/compat.rs -o /tmp/compat && /tmp/compat
+//! COMPAT_REPO_ROOT=$PWD rustc --edition 2021 --test tests/compat.rs -o /tmp/compat && /tmp/compat
 //! ```
 //!
 //! Fixture workspaces under `tests/fixtures/{unicode-path,case-sensitive,
-//! deep-nesting}` are copied to a temp dir before every run so the committed
-//! fixtures (including their `Cargo.lock` files) are never mutated. CRLF
+//! deep-nesting}` are lockfile-free by repo convention
+//! (`tests/fixtures/**/Cargo.lock` in `.gitignore`) and are copied to a
+//! temp dir before every run so the committed fixtures are never mutated. CRLF
 //! variants are generated at test time (byte conversion) so git line-ending
 //! normalization cannot silently erase the coverage.
 
@@ -245,8 +246,8 @@ fn module_case_is_preserved_exactly() {
         "exact-case module expected: {stdout}"
     );
     assert!(
-        !stdout.to_lowercase().contains("featurebox.rs") || stdout.contains("FeatureBox.rs"),
-        "file name must keep its case: {stdout}"
+        stdout.contains("FeatureBox.rs"),
+        "emitted file path must keep its exact case: {stdout}"
     );
     // A case-folding engine would classify `featurebox`/`baseapi` against the
     // exact-case layer patterns and report AA-RS-004 instead of AA-RS-002.
@@ -299,9 +300,9 @@ fn deep_nesting_is_analyzed_to_the_leaf() {
 
 #[test]
 fn two_checkouts_are_byte_identical() {
-    let (_first_dir, first_manifest, first_contract) =
+    let (first_dir, first_manifest, first_contract) =
         stage_fixture("deep-nesting", "checkout-first");
-    let (_second_dir, second_manifest, second_contract) =
+    let (second_dir, second_manifest, second_contract) =
         stage_fixture("deep-nesting", "checkout-second");
     let (first_code, first_out, _) =
         run_cli(&first_manifest, &first_contract, &["--format", "json"]);
@@ -317,11 +318,16 @@ fn two_checkouts_are_byte_identical() {
     );
     // No absolute checkout path may leak into machine-readable output.
     assert!(
-        !first_out.contains(_first_dir.to_string_lossy().as_ref()),
+        !first_out.contains(first_dir.to_string_lossy().as_ref()),
         "absolute checkout path leaked: {first_out}"
     );
     assert!(
-        !first_out.contains("/tmp"),
+        !first_out.contains(second_dir.to_string_lossy().as_ref()),
+        "absolute checkout path leaked: {first_out}"
+    );
+    let temp_dir = std::env::temp_dir().to_string_lossy().into_owned();
+    assert!(
+        !first_out.contains(temp_dir.as_str()),
         "temp-dir path leaked: {first_out}"
     );
 }
@@ -446,6 +452,7 @@ fn cargo_package_lists_all_crates() {
             "manifest must be packaged for {package}"
         );
     }
+    // Manual snapshot (2026-12-07, rustc 1.100.1 / cargo 1.100.1):
     // `cargo publish --dry-run` verdicts (needs no upload) are recorded in
     // docs/compatibility.md: `architecture-contract` passes; the analyzer and
     // CLI crates fail because their path dependencies carry no `version`
