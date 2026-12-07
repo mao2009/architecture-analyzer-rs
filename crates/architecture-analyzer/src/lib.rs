@@ -2,6 +2,7 @@
 
 pub mod cargo_graph;
 pub mod diagnostic;
+pub mod drift;
 pub mod output;
 pub mod rules;
 pub mod rust_analysis;
