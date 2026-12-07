@@ -1,13 +1,14 @@
 //! Rust source analysis built on `syn` (Stable Rust, no regex parsing).
 //!
 //! Scope: `mod` / `use` / `pub use` declarations, inline vs file modules,
-//! `#[path]` attributes, `crate::` / `self::` / `super::` prefixes, aliases,
-//! use-trees, call/type paths, `unsafe` items, visibility.
+//! `#[path]` attributes, `crate::` / `self::` / `super::` prefixes, scoped
+//! aliases, multi-hop `pub use` tracking (visited-set guard), use-trees,
+//! call/type paths, `unsafe` items, visibility.
 //!
 //! Explicit non-goals (recorded as `UnresolvedUsage`, never as "clean"):
-//! name resolution across re-exports, glob-import targets, trait methods,
-//! macro expansion / proc macros, `include!`, build.rs-generated code, `cfg`
-//! / feature-gated branches.
+//! ambiguous or cyclic re-exports, glob-import targets (external globs stay
+//! `UNRESOLVED`), trait methods, macro expansion / proc macros, `include!`,
+//! build.rs-generated code, `cfg` / feature-gated branches.
 
 use std::path::{Path, PathBuf};
 use syn::spanned::Spanned;
@@ -91,8 +92,32 @@ pub struct SourceAnalysis {
     pub unresolved: Vec<UnresolvedUsage>,
     /// `use original as alias` renames seen anywhere in the crate, applied
     /// textually to call/type paths (`alias::Item` -> `original::Item`).
-    /// First-segment textual rewrite; shadowing across scopes is not modeled.
+    /// Legacy crate-global view (kept for compatibility); resolution uses
+    /// `scoped_aliases` so an alias only applies inside its defining module.
     pub aliases: std::collections::BTreeMap<String, String>,
+    /// Scope-aware aliases: (`defining module`, `alias`) -> normalized original.
+    /// An alias is visible only in its defining module (Rust `use` scoping:
+    /// not inherited by child modules, not visible to siblings).
+    pub scoped_aliases: Vec<ScopedAlias>,
+    /// `pub use` re-exports: `exporting_module::exported_name` -> target path.
+    /// Glob re-exports are not recorded here (targets unenumerable).
+    pub reexports: Vec<Reexport>,
+}
+
+/// A single `use original as alias` binding with its defining module.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ScopedAlias {
+    pub scope_module: String,
+    pub alias: String,
+    pub original: String,
+}
+
+/// A single `pub use` re-export edge.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Reexport {
+    pub exporting_module: String,
+    pub exported_name: String,
+    pub target: String,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -205,23 +230,19 @@ pub fn analyze_crate_sources(
         visitor.visit_file(&syntax);
     }
 
-    // Resolve `use x as y` aliases textually across recorded paths so that
-    // banned-API and module rules see through renames.
-    for (alias, original) in analysis.aliases.clone() {
-        let rewrite = |path: &mut String| {
-            if path == &alias {
-                *path = original.clone();
-            } else if let Some(rest) = path.strip_prefix(&format!("{alias}::")) {
-                *path = format!("{original}::{rest}");
-            }
-        };
-        for usage in &mut analysis.api_usages {
-            rewrite(&mut usage.path);
-        }
-        for dep in &mut analysis.module_dependencies {
-            rewrite(&mut dep.to_module);
-        }
-    }
+    // Resolve `use x as y` aliases with module scoping so that banned-API
+    // and module rules see through renames without cross-module leakage.
+    // An alias applies only inside its defining module (Rust `use` scoping).
+    // Ambiguous bindings (same scope+alias -> distinct originals) are
+    // fail-closed: left unresolved with an `ambiguous-alias` marker.
+    apply_scoped_aliases(&mut analysis);
+
+    // Resolve `pub use` re-exports transitively (multi-hop) with a
+    // visited-set recursion guard. Resolved origins are ADDED alongside the
+    // written path (attribution preserved). Ambiguous targets and cycles
+    // stay UNRESOLVED (fail-closed); external-glob dependencies are never
+    // resolved to CONFIRMED here.
+    resolve_reexports(&mut analysis);
 
     // Dedupe modules discovered both via `mod` declarations and file scan.
     {
@@ -632,14 +653,89 @@ impl<'a> Visit<'_> for FileVisitor<'a> {
         let mut is_glob = false;
         let mut paths = Vec::new();
         let mut glob_prefixes = Vec::new();
+        let mut renames: Vec<(String, String)> = Vec::new();
+        // Scope-aware alias collection: `as` bindings are recorded with the
+        // defining module so later rewriting does not leak across modules.
+        // `collect_use_paths` also keeps the legacy crate-global `aliases`
+        // map populated for compatibility.
+        let scope_module = current.clone();
+        // Only normalize entries pushed by THIS `use` statement: matching
+        // all historical (scope, alias) entries would let a later duplicate
+        // alias silently clobber an earlier one (fail-open last-writer).
+        let alias_start = self.analysis.scoped_aliases.len();
         collect_use_paths(
             &node.tree,
             String::new(),
             &mut paths,
             &mut is_glob,
             &mut glob_prefixes,
+            &scope_module,
             &mut self.analysis.aliases,
+            &mut self.analysis.scoped_aliases,
+            &mut renames,
         );
+        // Record `pub use` re-export edges (non-glob only; glob targets are
+        // unenumerable and stay UNRESOLVED). `renames` maps raw original ->
+        // alias so `pub use foo::Bar as Baz` exports `Baz`, not `Bar`.
+        let is_pub = matches!(kind, ModuleDepKind::PubUse);
+        if is_pub && !is_glob {
+            let rename_by_original: std::collections::BTreeMap<&str, &str> = renames
+                .iter()
+                .map(|(original, alias)| (original.as_str(), alias.as_str()))
+                .collect();
+            for raw in &paths {
+                let normalized = normalize_use_path(&current, raw);
+                let exported_name = rename_by_original
+                    .get(raw.as_str())
+                    .map(|alias| (*alias).to_string())
+                    .unwrap_or_else(|| {
+                        normalized
+                            .rsplit("::")
+                            .next()
+                            .unwrap_or(&normalized)
+                            .to_string()
+                    });
+                // Normalize alias originals stored during collection: they
+                // were recorded raw; fix up the matching scoped entry now
+                // that the normalized target is known.
+                // Normalize only this statement's scoped entries (see alias_start).
+                for entry in &mut self.analysis.scoped_aliases[alias_start..] {
+                    if entry.scope_module == current
+                        && Some(entry.alias.as_str())
+                            == rename_by_original.get(raw.as_str()).copied()
+                    {
+                        entry.original = normalized.clone();
+                    }
+                }
+                self.analysis.reexports.push(Reexport {
+                    exporting_module: current.clone(),
+                    exported_name,
+                    target: normalized,
+                });
+            }
+        } else if is_pub && is_glob {
+            // Glob re-exports stay unresolved by construction (no edges).
+            // Normalize only this statement's scoped aliases (see alias_start).
+            for (raw, alias) in &renames {
+                let normalized = normalize_use_path(&current, raw);
+                for entry in &mut self.analysis.scoped_aliases[alias_start..] {
+                    if entry.scope_module == current && &entry.alias == alias {
+                        entry.original = normalized.clone();
+                    }
+                }
+            }
+        } else {
+            // Plain `use ... as ...`: normalize only this statement's scoped
+            // alias originals (see alias_start).
+            for (raw, alias) in &renames {
+                let normalized = normalize_use_path(&current, raw);
+                for entry in &mut self.analysis.scoped_aliases[alias_start..] {
+                    if entry.scope_module == current && &entry.alias == alias {
+                        entry.original = normalized.clone();
+                    }
+                }
+            }
+        }
         let internal_glob = is_glob
             && !glob_prefixes.is_empty()
             && glob_prefixes
@@ -854,13 +950,17 @@ fn is_benign_macro(name: &str) -> bool {
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn collect_use_paths(
     tree: &syn::UseTree,
     prefix: String,
     out: &mut Vec<String>,
     is_glob: &mut bool,
     glob_prefixes: &mut Vec<String>,
-    aliases: &mut std::collections::BTreeMap<String, String>,
+    scope_module: &str,
+    legacy_aliases: &mut std::collections::BTreeMap<String, String>,
+    scoped_aliases: &mut Vec<ScopedAlias>,
+    renames: &mut Vec<(String, String)>,
 ) {
     match tree {
         syn::UseTree::Path(path) => {
@@ -869,7 +969,17 @@ fn collect_use_paths(
             } else {
                 format!("{prefix}::{}", path.ident)
             };
-            collect_use_paths(&path.tree, next, out, is_glob, glob_prefixes, aliases);
+            collect_use_paths(
+                &path.tree,
+                next,
+                out,
+                is_glob,
+                glob_prefixes,
+                scope_module,
+                legacy_aliases,
+                scoped_aliases,
+                renames,
+            );
         }
         syn::UseTree::Name(name) => {
             let full = if prefix.is_empty() {
@@ -881,13 +991,23 @@ fn collect_use_paths(
         }
         syn::UseTree::Rename(rename) => {
             // `use foo as bar`: dependency target is the original path;
-            // remember the rename so call sites through `bar` resolve to `foo`.
+            // remember the rename scoped to the defining module so call
+            // sites through `bar` resolve to `foo` without leaking into
+            // sibling modules. The legacy crate-global map is also kept.
             let original = if prefix.is_empty() {
                 rename.ident.to_string()
             } else {
                 format!("{prefix}::{}", rename.ident)
             };
-            aliases.insert(rename.rename.to_string(), original.clone());
+            let alias = rename.rename.to_string();
+            legacy_aliases.insert(alias.clone(), original.clone());
+            scoped_aliases.push(ScopedAlias {
+                scope_module: scope_module.to_string(),
+                alias: alias.clone(),
+                // Normalized later in `visit_item_use` (needs `current`).
+                original: original.clone(),
+            });
+            renames.push((original.clone(), alias));
             out.push(original);
         }
         syn::UseTree::Glob(_) => {
@@ -899,7 +1019,17 @@ fn collect_use_paths(
         }
         syn::UseTree::Group(group) => {
             for item in &group.items {
-                collect_use_paths(item, prefix.clone(), out, is_glob, glob_prefixes, aliases);
+                collect_use_paths(
+                    item,
+                    prefix.clone(),
+                    out,
+                    is_glob,
+                    glob_prefixes,
+                    scope_module,
+                    legacy_aliases,
+                    scoped_aliases,
+                    renames,
+                );
             }
         }
     }
@@ -948,6 +1078,317 @@ fn normalize_use_path(from_module: &str, raw: &str) -> String {
     } else {
         raw.to_string()
     }
+}
+
+/// Apply scope-aware aliases: an alias rewrites only paths whose
+/// `from_module` equals the alias's defining module. First-segment textual
+/// rewrite (`alias::Rest` -> `original::Rest`). Ambiguous bindings in the
+/// same scope stay unresolved (fail-closed) with an `ambiguous-alias` marker.
+fn apply_scoped_aliases(analysis: &mut SourceAnalysis) {
+    // Group by (scope, alias) to detect same-scope ambiguity.
+    let mut by_scope: std::collections::BTreeMap<(String, String), Vec<String>> =
+        std::collections::BTreeMap::new();
+    for entry in &analysis.scoped_aliases {
+        by_scope
+            .entry((entry.scope_module.clone(), entry.alias.clone()))
+            .or_default()
+            .push(entry.original.clone());
+    }
+    let mut ambiguous: std::collections::BTreeSet<(String, String)> =
+        std::collections::BTreeSet::new();
+    for (key, originals) in &by_scope {
+        let mut distinct = originals.clone();
+        distinct.sort();
+        distinct.dedup();
+        if distinct.len() > 1 {
+            ambiguous.insert(key.clone());
+        }
+    }
+    // Deduplicate scoped entries for deterministic rewriting.
+    let mut resolved: std::collections::BTreeMap<(String, String), String> =
+        std::collections::BTreeMap::new();
+    for entry in &analysis.scoped_aliases {
+        let key = (entry.scope_module.clone(), entry.alias.clone());
+        if ambiguous.contains(&key) {
+            continue;
+        }
+        resolved
+            .entry(key)
+            .or_insert_with(|| entry.original.clone());
+    }
+    for (scope, alias) in &ambiguous {
+        analysis.unresolved.push(UnresolvedUsage {
+            file: PathBuf::from(scope.clone()),
+            line: 0,
+            reason: "ambiguous-alias".to_string(),
+            detail: format!(
+                "alias '{alias}' in module '{scope}' binds to multiple targets; uses left unresolved"
+            ),
+        });
+    }
+    let rewrite_scoped =
+        |scope: &str,
+         path: &mut String,
+         resolved: &std::collections::BTreeMap<(String, String), String>| {
+            let first = path.split("::").next().unwrap_or(path.as_str());
+            // Exact or prefix match on the first segment only.
+            if let Some(original) = resolved.get(&(scope.to_string(), first.to_string())) {
+                if path.as_str() == first {
+                    *path = original.clone();
+                } else if let Some(rest) = path.strip_prefix(&format!("{first}::")) {
+                    *path = format!("{original}::{rest}");
+                }
+            }
+        };
+    for usage in &mut analysis.api_usages {
+        rewrite_scoped(&usage.from_module.clone(), &mut usage.path, &resolved);
+    }
+    for dep in &mut analysis.module_dependencies {
+        // Glob-derived UNRESOLVED edges keep their written prefix; alias
+        // rewriting still applies (the alias is orthogonal to the glob),
+        // but re-export resolution below skips UNRESOLVED edges.
+        rewrite_scoped(&dep.from_module.clone(), &mut dep.to_module, &resolved);
+    }
+    // Re-export targets are written paths too (`pub use bar::Thing` where
+    // `bar` is a local alias): rewrite them through the same resolved map
+    // so downstream resolution sees the true origin instead of a stale
+    // alias (which would miss bans and misattribute layers). Ambiguous
+    // aliases are absent from `resolved`, so their targets stay stale AND
+    // carry the `ambiguous-alias` marker (fail-closed on both sides).
+    for edge in &mut analysis.reexports {
+        rewrite_scoped(&edge.exporting_module.clone(), &mut edge.target, &resolved);
+    }
+}
+
+/// Outcome of following a `pub use` chain for one path.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum ReexportResolution {
+    /// Fully resolved (possibly after several hops) to a concrete target.
+    Resolved(String),
+    /// No re-export applies; keep the written path.
+    Unmapped,
+    /// Key maps to several distinct targets: fail-closed.
+    Ambiguous,
+    /// Chain revisits a node: fail-closed with a cycle marker.
+    Cycle,
+}
+
+/// Resolve `pub use` re-exports transitively with a visited-set recursion
+/// guard. Resolved origins are ADDED as extra `Use`/`PubUse` dependencies
+/// (written path preserved for attribution). Ambiguous and cyclic chains
+/// emit `ambiguous-reexport` / `reexport-cycle` markers and mark the use-site
+/// dependency UNRESOLVED. Dependencies already UNRESOLVED (notably
+/// external globs) are never upgraded to CONFIRMED here.
+fn resolve_reexports(analysis: &mut SourceAnalysis) {
+    // `exporting_module::exported_name` -> distinct normalized targets.
+    let mut map: std::collections::BTreeMap<String, Vec<String>> =
+        std::collections::BTreeMap::new();
+    for edge in &analysis.reexports {
+        let key = format!("{}::{}", edge.exporting_module, edge.exported_name);
+        let targets = map.entry(key).or_default();
+        if !targets.contains(&edge.target) {
+            targets.push(edge.target.clone());
+        }
+    }
+    for targets in map.values_mut() {
+        targets.sort();
+    }
+    // Snapshot the pre-resolution dependency list: newly added resolved
+    // edges must not themselves be re-resolved in this pass.
+    let snapshot = analysis.module_dependencies.clone();
+    let mut additions: Vec<ModuleDependency> = Vec::new();
+    let mut ambiguous_keys: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+    let mut cycle_keys: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+    for dep in &snapshot {
+        if matches!(dep.kind, ModuleDepKind::ModDeclaration) {
+            continue;
+        }
+        // Fail-closed: never resolve an already-UNRESOLVED edge (external
+        // globs stay UNRESOLVED; ambiguous edges stay ambiguous).
+        if dep.precision == Precision::Unresolved {
+            continue;
+        }
+        match resolve_one_path(&dep.to_module, &map) {
+            ReexportResolution::Resolved(origin) if origin != dep.to_module => {
+                additions.push(ModuleDependency {
+                    from_module: dep.from_module.clone(),
+                    to_module: origin,
+                    file: dep.file.clone(),
+                    line: dep.line,
+                    kind: dep.kind.clone(),
+                    precision: Precision::Confirmed,
+                });
+            }
+            ReexportResolution::Ambiguous => {
+                ambiguous_keys.insert(dep.to_module.clone());
+            }
+            ReexportResolution::Cycle => {
+                cycle_keys.insert(dep.to_module.clone());
+            }
+            ReexportResolution::Resolved(_) | ReexportResolution::Unmapped => {}
+        }
+    }
+    // Resolve API call/type paths through the same chains (banned-API sees
+    // through re-exports). Unresolvable ones are left as written; markers
+    // below cover the dependency side fail-closed.
+    for usage in &mut analysis.api_usages {
+        // `use`-statement evidence (column 0) mirrors dependencies and is
+        // resolved via added edges; only rewrite real code references here
+        // to avoid double-counting, but resolving both is harmless. We
+        // resolve non-`use` paths plus keep `use` paths in sync when they
+        // were CONFIRMED.
+        if usage.column == 0 {
+            continue;
+        }
+        match resolve_one_path(&usage.path, &map) {
+            ReexportResolution::Resolved(origin) => {
+                usage.path = origin;
+            }
+            ReexportResolution::Ambiguous => {
+                ambiguous_keys.insert(usage.path.clone());
+            }
+            ReexportResolution::Cycle => {
+                cycle_keys.insert(usage.path.clone());
+            }
+            ReexportResolution::Unmapped => {}
+        }
+    }
+    // Also sync `use`-statement api_usages that mirror resolved deps.
+    for usage in &mut analysis.api_usages {
+        if usage.column != 0 {
+            continue;
+        }
+        if let ReexportResolution::Resolved(origin) = resolve_one_path(&usage.path, &map) {
+            // Only sync when a resolved edge was actually added for the same
+            // (from_module, written path); ambiguous/cyclic stays as written.
+            let written = usage.path.clone();
+            let has_resolved = additions
+                .iter()
+                .any(|dep| dep.from_module == usage.from_module && dep.to_module == origin);
+            let is_ambiguous_or_cycle =
+                ambiguous_keys.contains(&written) || cycle_keys.contains(&written);
+            if has_resolved && !is_ambiguous_or_cycle {
+                usage.path = origin;
+            }
+        }
+    }
+    analysis.module_dependencies.extend(additions);
+    // Mark ambiguous use sites UNRESOLVED (fail-closed, never clean).
+    for key in &ambiguous_keys {
+        for dep in &mut analysis.module_dependencies {
+            if dep.to_module == *key && dep.precision == Precision::Confirmed {
+                dep.precision = Precision::Unresolved;
+            }
+        }
+    }
+    for key in ambiguous_keys {
+        // Emit one marker per ambiguous key (deduplicated, deterministic).
+        let (file, line) = snapshot
+            .iter()
+            .find(|dep| dep.to_module == key)
+            .map(|dep| (dep.file.clone(), dep.line))
+            .unwrap_or_else(|| (PathBuf::from("."), 0));
+        analysis.unresolved.push(UnresolvedUsage {
+            file,
+            line,
+            reason: "ambiguous-reexport".to_string(),
+            detail: format!("re-export '{key}' resolves to multiple targets; use left unresolved"),
+        });
+    }
+    // Mark cyclic use sites UNRESOLVED and emit cycle markers.
+    for key in &cycle_keys {
+        for dep in &mut analysis.module_dependencies {
+            if dep.to_module == *key && dep.precision == Precision::Confirmed {
+                dep.precision = Precision::Unresolved;
+            }
+        }
+    }
+    for key in cycle_keys {
+        let (file, line) = snapshot
+            .iter()
+            .find(|dep| dep.to_module == key)
+            .map(|dep| (dep.file.clone(), dep.line))
+            .unwrap_or_else(|| (PathBuf::from("."), 0));
+        analysis.unresolved.push(UnresolvedUsage {
+            file,
+            line,
+            reason: "reexport-cycle".to_string(),
+            detail: format!(
+                "re-export chain for '{key}' is cyclic; resolution stopped (fail-closed)"
+            ),
+        });
+    }
+}
+
+/// Follow one path through `map` with longest-prefix matching and a
+/// visited-set guard. `map` keys are `module::Name`; a path `M::Name::Rest`
+/// resolves the prefix and reattaches `::Rest`.
+fn resolve_one_path(
+    path: &str,
+    map: &std::collections::BTreeMap<String, Vec<String>>,
+) -> ReexportResolution {
+    let mut current = path.to_string();
+    let mut visited: std::collections::HashSet<String> = std::collections::HashSet::new();
+    visited.insert(current.clone());
+    let mut progressed = false;
+    // Bound iterations by map size + 1: terminates even on adversarial input.
+    let bound = map.len().saturating_add(1).max(1);
+    for _ in 0..bound {
+        let Some((key, suffix)) = longest_reexport_prefix(&current, map) else {
+            break;
+        };
+        let targets = &map[key];
+        if targets.len() > 1 {
+            return ReexportResolution::Ambiguous;
+        }
+        let next = if suffix.is_empty() {
+            targets[0].clone()
+        } else {
+            format!("{}::{suffix}", targets[0])
+        };
+        if !visited.insert(next.clone()) {
+            return ReexportResolution::Cycle;
+        }
+        current = next;
+        progressed = true;
+    }
+    // If the step limit was exhausted without fixpoint, treat as a cycle
+    // (fail-closed) rather than looping forever.
+    if longest_reexport_prefix(&current, map).is_some() {
+        return ReexportResolution::Cycle;
+    }
+    if progressed {
+        ReexportResolution::Resolved(current)
+    } else {
+        ReexportResolution::Unmapped
+    }
+}
+
+/// Longest `map` key that is a `::`-boundary prefix of `path`.
+/// Returns the key and the trailing suffix (empty when exact match).
+fn longest_reexport_prefix<'a>(
+    path: &str,
+    map: &'a std::collections::BTreeMap<String, Vec<String>>,
+) -> Option<(&'a String, String)> {
+    let mut best: Option<(&String, String)> = None;
+    for key in map.keys() {
+        if path == key.as_str() {
+            if best
+                .as_ref()
+                .map_or(true, |(prev, _)| key.len() > prev.len())
+            {
+                best = Some((key, String::new()));
+            }
+        } else if let Some(suffix) = path.strip_prefix(&format!("{key}::")) {
+            if best
+                .as_ref()
+                .map_or(true, |(prev, _)| key.len() > prev.len())
+            {
+                best = Some((key, suffix.to_string()));
+            }
+        }
+    }
+    best
 }
 
 fn path_to_string(path: &syn::Path) -> String {
