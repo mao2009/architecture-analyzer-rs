@@ -29,7 +29,7 @@ SARIF 出力、コード生成、高度な意味解析（re-export 越しの名�
 
 ## インストール
 
-Rust 1.70 以上（stable）が必要。
+Rust 1.89 以上（stable）が必要。
 
 ```sh
 cargo install --path crates/cargo-architecture

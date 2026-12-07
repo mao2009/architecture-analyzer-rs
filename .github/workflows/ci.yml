@@ -57,3 +57,15 @@ jobs:
           test "$human" -eq 1 && test "$sarif" -eq 1
           python3 -c "import json; d=json.load(open('/tmp/aa-probe.sarif')); assert d['version']=='2.1.0'; assert any(r['ruleId']=='AA-RS-001' for r in d['runs'][0]['results']); assert len(d['runs'][0]['tool']['driver']['rules'])==11"
           rm -f /tmp/aa-probe.sarif
+  msrv:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: "1.89"
+      - uses: Swatinem/rust-cache@v2
+      - name: check under MSRV (locked)
+        run: cargo check --workspace --locked
+      - name: test under MSRV (locked)
+        run: cargo test --workspace --locked
