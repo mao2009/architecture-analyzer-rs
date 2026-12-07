@@ -29,3 +29,31 @@ jobs:
         run: cargo build --workspace --release
       - name: self-check (dogfood own contract)
         run: cargo run --release -p cargo-architecture -- check
+  strict:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: strict check passes on the clean fixture
+        run: cargo run -p cargo-architecture -- check --manifest-path tests/fixtures/clean/Cargo.toml --contract tests/fixtures/clean/architecture.contract.json --strict
+      - name: strict fails closed on the unresolved fixture (expects exit 2)
+        run: |
+          set +e
+          cargo run -p cargo-architecture -- check --manifest-path tests/fixtures/unresolved/Cargo.toml --contract tests/fixtures/unresolved/architecture.contract.json --strict
+          code=$?
+          test "$code" -eq 2
+      - name: sarif refuses a real violation in a temp copy (expects exit 1)
+        run: |
+          set +e
+          rm -rf /tmp/aa-strict-probe
+          cp -r tests/fixtures/clean /tmp/aa-strict-probe
+          python3 -c "import json; p='/tmp/aa-strict-probe/architecture.contract.json'; d=json.load(open(p)); d['rules']['deny']=[{'from':'app','to':'core','reason':'CI probe'}]; json.dump(d, open(p,'w'), indent=2)"
+          cargo run -p cargo-architecture -- check --manifest-path /tmp/aa-strict-probe/Cargo.toml --contract /tmp/aa-strict-probe/architecture.contract.json --format human
+          human=$?
+          cargo run -p cargo-architecture -- check --manifest-path /tmp/aa-strict-probe/Cargo.toml --contract /tmp/aa-strict-probe/architecture.contract.json --format sarif > /tmp/aa-probe.sarif
+          sarif=$?
+          rm -rf /tmp/aa-strict-probe
+          test "$human" -eq 1 && test "$sarif" -eq 1
+          python3 -c "import json; d=json.load(open('/tmp/aa-probe.sarif')); assert d['version']=='2.1.0'; assert any(r['ruleId']=='AA-RS-001' for r in d['runs'][0]['results']); assert len(d['runs'][0]['tool']['driver']['rules'])==7"
+          rm -f /tmp/aa-probe.sarif
