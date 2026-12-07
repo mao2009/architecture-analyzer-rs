@@ -22,7 +22,7 @@ the `architecture.baseline.json` ratchet for legacy violations.
   at contract load (fail-closed): an exception without a reviewable reason is
   a configuration error (exit code 2), not a silent pass.
 - `rule_id` must name a known rule (`AA-RS-001/002/003/004/005/006/008/009/
-  010/011`); unknown IDs are rejected at load so typos cannot silently become
+  010/011/012`); unknown IDs are rejected at load so typos cannot silently become
   dead config. `AA-RS-008` is rejected outright: gaps are never suppressible,
   so such an exception could never match.
 - `package` / `module` / `file` / `line` narrow the suppression. Every field
@@ -35,7 +35,7 @@ the `architecture.baseline.json` ratchet for legacy violations.
   slashes on all platforms. Suppression granularity is the whole line: `file`
   + `line` suppresses every finding on that line regardless of column
   (neither exceptions nor baseline entries carry a column field).
-- Dead exceptions are reported as `AA-RS-009` by `check()`: Warning by
+- Dead exceptions are reported as `AA-RS-012` by `check()`: Warning by
   default, Error under `--strict` (same severity rule as drift-010). Use
   `rules::unused_exceptions(diagnostics, exceptions)` to list entries that
   match no current finding, then remove or narrow them.

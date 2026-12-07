@@ -42,7 +42,10 @@ Every finding carries a precision:
 - `include!` and build.rs-generated code.
 - `cfg` / Cargo-feature-gated branches (all branches are analyzed as written;
   feature-unification effects are not modeled).
-- Conditional dependency activation beyond recording `target_specific`.
+- Conditional dependency activation beyond recording `target_specific`:
+  manifest `[target.cfg(..)]` dependencies are recorded as edges but are not
+  flagged (gating the dependency itself is out of scope; only `#[cfg]` /
+  layout-affecting `#[cfg_attr]` gates in Rust source emit AA-RS-008).
 
 ## Strict mode
 

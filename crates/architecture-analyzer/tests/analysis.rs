@@ -272,6 +272,7 @@ fn external_crate_lists_are_enforced() {
         kind: DependencyKind::Normal,
         optional: false,
         target_specific: false,
+        features: Vec::new(),
     };
     graph.edges.push(edge("openssl"));
     graph.edges.push(edge("mystery_crate"));
@@ -526,7 +527,7 @@ fn unused_exceptions_return_non_matching_entries() {
 
 #[test]
 fn check_reports_unused_exceptions_as_drift_warning_or_strict_error() {
-    // F-03: wire unused exceptions into check() as AA-RS-009, mirroring
+    // F-03: wire unused exceptions into check() as AA-RS-012, mirroring
     // drift-010 semantics (Warning default, Error under strict).
     use architecture_analyzer::cargo_graph::{CrateGraph, CrateNode};
 
@@ -563,7 +564,7 @@ fn check_reports_unused_exceptions_as_drift_warning_or_strict_error() {
     let diagnostics = rules::check(&input);
     let unused: Vec<_> = diagnostics
         .iter()
-        .filter(|diagnostic| diagnostic.rule_id == "AA-RS-009")
+        .filter(|diagnostic| diagnostic.rule_id == "AA-RS-012")
         .collect();
     assert_eq!(
         unused.len(),
@@ -582,7 +583,7 @@ fn check_reports_unused_exceptions_as_drift_warning_or_strict_error() {
     let diagnostics = rules::check(&input);
     let unused: Vec<_> = diagnostics
         .iter()
-        .filter(|diagnostic| diagnostic.rule_id == "AA-RS-009")
+        .filter(|diagnostic| diagnostic.rule_id == "AA-RS-012")
         .collect();
     assert_eq!(unused.len(), 1, "{diagnostics:?}");
     assert_eq!(unused[0].severity, Severity::Error, "{diagnostics:?}");

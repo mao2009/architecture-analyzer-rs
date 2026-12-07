@@ -427,6 +427,7 @@ pub const KNOWN_RULE_IDS: &[&str] = &[
     "AA-RS-009",
     "AA-RS-010",
     "AA-RS-011",
+    "AA-RS-012",
 ];
 
 /// A per-occurrence exception: suppresses one exact finding. Every field but
@@ -673,6 +674,7 @@ mod lane_d_tests {
             "AA-RS-009",
             "AA-RS-010",
             "AA-RS-011",
+            "AA-RS-012",
         ] {
             let text = format!(
                 r#"{{

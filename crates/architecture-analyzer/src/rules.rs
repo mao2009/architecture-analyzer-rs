@@ -33,8 +33,9 @@ pub const RULE_UNSAFE: &str = "AA-RS-006";
 pub const RULE_UNRESOLVED: &str = "AA-RS-008";
 /// Dead-exception lint (Lane D, R2): an `exceptions[]` entry that matches
 /// no current finding. Warning by default, error under `--strict` (mirrors
-/// drift-010 severity semantics).
-pub const RULE_UNUSED_EXCEPTION: &str = "AA-RS-009";
+/// drift-010 severity semantics). Uses AA-RS-012: AA-RS-009/010 belong to
+/// Lane A drift, AA-RS-011 to module cycles.
+pub const RULE_UNUSED_EXCEPTION: &str = "AA-RS-012";
 pub const RULE_MODULE_CYCLE: &str = "AA-RS-011";
 
 pub struct AnalysisInput<'a> {
@@ -84,6 +85,12 @@ pub fn check(input: &AnalysisInput<'_>) -> Vec<Diagnostic> {
             Some("Remove the stale exception or update its location fields.".to_string());
         diagnostics.push(diagnostic);
     }
+    // Contract-effectiveness (Lane A): dead policy and contradictions.
+    diagnostics.extend(crate::drift::check_drift(&crate::drift::DriftInput {
+        contract: input.contract,
+        graph: input.graph,
+        strict: input.strict,
+    }));
     sort_diagnostics(&mut diagnostics);
     diagnostics
 }
@@ -460,7 +467,7 @@ pub fn apply_exceptions(diagnostics: &[Diagnostic], exceptions: &[Exception]) ->
 
 /// Exceptions that match no current finding: dead policy to clean up.
 /// Callers gate on this being empty; `check()` reports each entry as
-/// `AA-RS-009` (Warning default, Error under strict).
+/// `AA-RS-012` (Warning default, Error under strict).
 pub fn unused_exceptions(diagnostics: &[Diagnostic], exceptions: &[Exception]) -> Vec<Exception> {
     exceptions
         .iter()
