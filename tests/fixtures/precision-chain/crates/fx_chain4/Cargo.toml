@@ -1,0 +1,4 @@
+[package]
+name = "fx_chain4"
+version = "0.1.0"
+edition = "2021"

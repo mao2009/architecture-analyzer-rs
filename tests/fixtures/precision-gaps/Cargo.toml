@@ -1,0 +1,14 @@
+[workspace]
+members = [
+  "crates/fx_shadow",
+  "crates/fx_gre",
+  "crates/fx_gen",
+  "vendor/my-dep",
+  "vendor/dep_t",
+  "vendor/dep_w",
+]
+resolver = "2"
+
+[workspace.dependencies.wdep]
+path = "vendor/dep_w"
+version = "0.1.0"

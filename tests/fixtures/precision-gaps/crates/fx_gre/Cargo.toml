@@ -1,0 +1,15 @@
+[package]
+name = "fx_gre"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies.wdep]
+workspace = true
+
+[dependencies.my-dep]
+path = "../../vendor/my-dep"
+version = "0.1.0"
+
+[target.'cfg(unix)'.dependencies.tdep]
+path = "../../vendor/dep_t"
+version = "0.1.0"
