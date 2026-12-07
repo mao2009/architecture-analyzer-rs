@@ -1,0 +1,12 @@
+{
+  "schema_version": 1,
+  "layers": [{ "name": "uni", "crates": ["fx_uni"] }],
+  "rules": {
+    "allow": [],
+    "banned_apis": [
+      { "path": "std::env::set_var", "layers": ["uni"], "reason": "No global env mutation." }
+    ],
+    "unsafe_policy": { "mode": "deny" }
+  },
+  "unclassified": { "mode": "deny" }
+}
