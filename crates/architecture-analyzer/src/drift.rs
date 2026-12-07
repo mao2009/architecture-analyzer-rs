@@ -20,8 +20,8 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use architecture_analyzer::cargo_graph::CrateGraph;
-use architecture_analyzer::diagnostic::{sort_diagnostics, Diagnostic, Severity};
+use crate::cargo_graph::CrateGraph;
+use crate::diagnostic::{sort_diagnostics, Diagnostic, Severity};
 use architecture_contract::Contract;
 
 /// The contract contradicts itself (allow vs deny, self-deny, external

@@ -4,20 +4,15 @@
 //! `tests/fixtures/drift-*/`, `docs/drift.md`, and appended cases in
 //! `architecture-contract/tests/schema.rs`.
 //!
-//! The drift module is loaded by path (`#[path]`) instead of via `lib.rs`
-//! so parallel R2 lanes can each add a module without conflicting on the
-//! crate root. The supervisor wires the modules together at merge time.
-
-#[path = "../src/drift.rs"]
-mod drift;
-
 use std::path::{Path, PathBuf};
 
 use architecture_analyzer::cargo_graph::{CrateGraph, CrateNode, DependencyEdge, DependencyKind};
 use architecture_analyzer::diagnostic::Severity;
 use architecture_contract::Contract;
 
-use drift::{DriftInput, RULE_CONTRADICTION, RULE_DEAD_POLICY};
+use architecture_analyzer::drift::{
+    check_drift, DriftDiagnostic, DriftInput, RULE_CONTRADICTION, RULE_DEAD_POLICY,
+};
 
 fn fixture(name: &str) -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -81,13 +76,13 @@ fn graph_with(edges: Vec<DependencyEdge>) -> CrateGraph {
     graph
 }
 
-fn check(contract: &Contract, graph: &CrateGraph, strict: bool) -> Vec<drift::DriftDiagnostic> {
+fn check(contract: &Contract, graph: &CrateGraph, strict: bool) -> Vec<DriftDiagnostic> {
     let input = DriftInput {
         contract,
         graph,
         strict,
     };
-    drift::check_drift(&input)
+    check_drift(&input)
 }
 
 fn has(contract: &Contract, graph: &CrateGraph, strict: bool, rule: &str) -> bool {
