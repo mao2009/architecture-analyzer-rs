@@ -1,0 +1,14 @@
+{
+  "schema_version": 1,
+  "layers": [
+    { "name": "inner", "crates": ["fx_inner"] },
+    { "name": "mid", "crates": ["fx_mid"] },
+    { "name": "outer", "crates": ["fx_outer"] }
+  ],
+  "rules": {
+    "allow": [{ "from": "mid", "to": "inner" }],
+    "deny": [{ "from": "outer", "to": "mid", "reason": "Outer must not reach mid, even via re-export." }],
+    "unsafe_policy": { "mode": "deny" }
+  },
+  "unclassified": { "mode": "deny" }
+}

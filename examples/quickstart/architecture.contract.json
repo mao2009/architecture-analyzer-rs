@@ -1,0 +1,12 @@
+{
+  "schema_version": 1,
+  "layers": [
+    { "name": "core", "crates": ["shop_core"] },
+    { "name": "app", "crates": ["shop_app"] }
+  ],
+  "rules": {
+    "allow": [{ "from": "app", "to": "core" }],
+    "unsafe_policy": { "mode": "deny" }
+  },
+  "unclassified": { "mode": "deny" }
+}

@@ -1,0 +1,19 @@
+[package]
+name = "cargo-architecture"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Cargo subcommand for architecture contract checks"
+
+[[bin]]
+name = "cargo-architecture"
+path = "src/main.rs"
+
+[dependencies]
+architecture-analyzer = { path = "../architecture-analyzer" }
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+clap.workspace = true
+cargo_metadata.workspace = true

@@ -1,0 +1,7 @@
+{
+  "schema_version": 1,
+  "layers": [{ "name": "lonely", "crates": ["fx_lonely"] }],
+  "rules": {},
+  "unclassified": { "mode": "deny" },
+  "bogus_future_option": true
+}

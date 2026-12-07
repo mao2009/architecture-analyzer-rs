@@ -1,0 +1,43 @@
+{
+  "schema_version": 1,
+  "layers": [
+    {
+      "name": "contract",
+      "crates": ["architecture-contract"],
+      "description": "Architecture contract model. Depends on nothing in this workspace."
+    },
+    {
+      "name": "analyzer",
+      "crates": ["architecture-analyzer"],
+      "description": "Analysis engine. May depend on contract; must never depend on cli."
+    },
+    {
+      "name": "cli",
+      "crates": ["cargo-architecture"],
+      "description": "CLI wiring only. Must not contain analysis logic."
+    }
+  ],
+  "rules": {
+    "allow": [
+      { "from": "cli", "to": "analyzer" },
+      { "from": "analyzer", "to": "contract" }
+    ],
+    "deny": [
+      {
+        "from": "contract",
+        "to": "analyzer",
+        "reason": "Contract layer must stay dependency-free."
+      },
+      { "from": "contract", "to": "cli" },
+      {
+        "from": "analyzer",
+        "to": "cli",
+        "reason": "Analysis logic must not depend on the CLI."
+      }
+    ],
+    "banned_apis": [],
+    "denied_external_crates": [],
+    "unsafe_policy": { "mode": "deny" }
+  },
+  "unclassified": { "mode": "deny" }
+}

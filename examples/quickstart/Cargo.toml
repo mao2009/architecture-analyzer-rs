@@ -1,0 +1,3 @@
+[workspace]
+members = ["crates/shop_core", "crates/shop_app"]
+resolver = "2"

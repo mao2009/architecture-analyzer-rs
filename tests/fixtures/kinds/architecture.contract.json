@@ -1,0 +1,13 @@
+{
+  "schema_version": 1,
+  "layers": [
+    { "name": "lib", "crates": ["fx_lib", "fx_dev", "fx_build", "fx_target"] },
+    { "name": "app", "crates": ["fx_consumer"] }
+  ],
+  "rules": {
+    "allow": [],
+    "deny": [{ "from": "app", "to": "lib", "reason": "Consumer must stay decoupled in this fixture." }],
+    "unsafe_policy": { "mode": "deny" }
+  },
+  "unclassified": { "mode": "deny" }
+}

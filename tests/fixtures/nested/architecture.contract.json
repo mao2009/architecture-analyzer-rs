@@ -1,0 +1,13 @@
+{
+  "schema_version": 1,
+  "layers": [
+    { "name": "base", "crates": ["fx_site"], "modules": ["fx_site::base*"] },
+    { "name": "feature", "crates": ["fx_site"], "modules": ["fx_site::feature*"] }
+  ],
+  "rules": {
+    "allow": [],
+    "deny": [{ "from": "feature", "to": "base", "reason": "Features must not depend on base internals." }],
+    "unsafe_policy": { "mode": "deny" }
+  },
+  "unclassified": { "mode": "deny" }
+}
