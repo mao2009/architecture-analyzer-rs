@@ -1,0 +1,9 @@
+{
+  "schema_version": 1,
+  "layers": [{ "name": "app", "crates": ["fx_cyc"] }],
+  "rules": {
+    "allow": [],
+    "unsafe_policy": { "mode": "deny" }
+  },
+  "unclassified": { "mode": "deny" }
+}
