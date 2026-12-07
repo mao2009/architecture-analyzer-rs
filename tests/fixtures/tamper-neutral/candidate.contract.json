@@ -1,0 +1,52 @@
+{
+  "schema_version": 1,
+  "layers": [
+    {
+      "name": "app",
+      "crates": [
+        "fx_app"
+      ],
+      "description": "reworded, same patterns"
+    },
+    {
+      "name": "core",
+      "crates": [
+        "fx_core"
+      ],
+      "description": "reworded"
+    }
+  ],
+  "rules": {
+    "allow": [
+      {
+        "from": "app",
+        "to": "core"
+      }
+    ],
+    "deny": [
+      {
+        "from": "core",
+        "to": "app",
+        "reason": "reworded reason, same meaning"
+      }
+    ],
+    "banned_apis": [
+      {
+        "path": "std::env::set_var"
+      }
+    ],
+    "denied_external_crates": [
+      "openssl"
+    ],
+    "allowed_external_crates": [
+      "serde"
+    ],
+    "unsafe_policy": {
+      "mode": "deny"
+    }
+  },
+  "unclassified": {
+    "mode": "deny"
+  },
+  "exceptions": []
+}

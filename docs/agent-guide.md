@@ -45,8 +45,10 @@ unanalyzed code proves nothing.**
 - `runs` has exactly one entry. `runs[0].tool.driver.rules` lists the
   `ruleDescriptors` — one descriptor per implemented rule ID
   (`AA-RS-001`, `AA-RS-002`, `AA-RS-003`, `AA-RS-004`, `AA-RS-005`,
-  `AA-RS-006`, `AA-RS-008`), each with `id`, `name`, `shortDescription`,
-  and `helpUri`.
+  `AA-RS-006`, `AA-RS-008`, `AA-RS-009`, `AA-RS-010`, `AA-RS-011`,
+  `AA-RS-012`, `AA-RS-013`; generated from the canonical `RULE_REGISTRY` in
+  `crates/architecture-analyzer/src/diagnostic.rs`), each with `id`,
+  `name`, `shortDescription`, `defaultConfiguration.level`, and `helpUri`.
 - `runs[0].results` holds one entry per finding, in deterministic order:
   `ruleId`, `level` (`error`/`warning`/`note`), `message.text`, optional
   `locations` (present only when the finding has a source file;
