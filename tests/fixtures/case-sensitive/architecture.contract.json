@@ -1,0 +1,13 @@
+{
+  "schema_version": 1,
+  "layers": [
+    { "name": "base", "crates": ["fx_case"], "modules": ["fx_case::Base*"] },
+    { "name": "feature", "crates": ["fx_case"], "modules": ["fx_case::Feature*"] }
+  ],
+  "rules": {
+    "allow": [],
+    "deny": [{ "from": "feature", "to": "base", "reason": "Mixed-case layer test." }],
+    "unsafe_policy": { "mode": "deny" }
+  },
+  "unclassified": { "mode": "deny" }
+}

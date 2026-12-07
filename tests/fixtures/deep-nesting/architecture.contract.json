@@ -1,0 +1,12 @@
+{
+  "schema_version": 1,
+  "layers": [{ "name": "deep", "crates": ["fx_deep"] }],
+  "rules": {
+    "allow": [],
+    "banned_apis": [
+      { "path": "std::process::Command", "reason": "No subprocess spawning at any depth." }
+    ],
+    "unsafe_policy": { "mode": "deny" }
+  },
+  "unclassified": { "mode": "deny" }
+}
