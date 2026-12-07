@@ -1,0 +1,13 @@
+{
+  "schema_version": 1,
+  "layers": [
+    { "name": "core", "crates": ["fx_core"] },
+    { "name": "app", "crates": ["fx_app"] }
+  ],
+  "rules": {
+    "allow": [{ "from": "app", "to": "core" }],
+    "deny": [{ "from": "app", "to": "core", "reason": "Accidental overlap with the allow above." }],
+    "unsafe_policy": { "mode": "deny" }
+  },
+  "unclassified": { "mode": "deny" }
+}

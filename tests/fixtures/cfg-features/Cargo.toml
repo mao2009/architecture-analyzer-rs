@@ -1,0 +1,3 @@
+[workspace]
+members = ["crates/fx_lib_feat", "crates/fx_consumer_feat"]
+resolver = "2"

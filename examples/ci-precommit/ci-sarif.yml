@@ -1,0 +1,32 @@
+# Example GitHub Actions workflow: architecture check with SARIF output.
+# Merge the `sarif` job below into your own `.github/workflows/*.yml`.
+# Uses only implemented flags: `check`, `--format sarif`, `--strict`.
+name: architecture-sarif
+
+on:
+  push:
+    branches: ["**"]
+  pull_request:
+
+jobs:
+  sarif:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: check (human format, exit codes enforce)
+        run: cargo run -p cargo-architecture -- check
+      - name: check (sarif)
+        run: cargo run -p cargo-architecture -- check --format sarif > architecture.sarif
+      - name: validate sarif version and ruleDescriptors
+        run: >
+          python3 -c "import json;
+          d=json.load(open('architecture.sarif'));
+          assert d['version']=='2.1.0', d.get('version');
+          rules=d['runs'][0]['tool']['driver']['rules'];
+          assert {r['id'] for r in rules} >= {'AA-RS-001','AA-RS-002','AA-RS-003','AA-RS-004','AA-RS-005','AA-RS-006','AA-RS-008'}, rules"
+      - name: upload sarif
+        uses: actions/upload-artifact@v4
+        with:
+          name: architecture-sarif
+          path: architecture.sarif

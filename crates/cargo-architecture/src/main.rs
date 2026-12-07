@@ -20,6 +20,7 @@ use clap::{Parser, Subcommand, ValueEnum};
 enum Format {
     Human,
     Json,
+    Sarif,
 }
 
 #[derive(Parser, Debug)]
@@ -254,7 +255,216 @@ fn emit(format: Format, diagnostics: &[architecture_analyzer::diagnostic::Diagno
     match format {
         Format::Human => print!("{}", render_human(diagnostics)),
         Format::Json => println!("{}", render_json(diagnostics)),
+        Format::Sarif => println!("{}", render_sarif(diagnostics)),
     }
+}
+
+/// Short, stable rule metadata for SARIF `ruleDescriptors`.
+///
+/// Descriptions mirror the implemented checks in `architecture_analyzer::rules`;
+/// no new detection behavior is implied by this table.
+///
+/// Built with explicit `Map` inserts (no `json!` macro) so the CLI's own
+/// sources stay free of macro-expansion gaps the analyzer reports as
+/// AA-RS-008 under `--strict`.
+fn sarif_string(value: &str) -> serde_json::Value {
+    serde_json::Value::String(value.to_string())
+}
+
+fn sarif_text_object(text: &str) -> serde_json::Value {
+    let mut map = serde_json::Map::new();
+    map.insert("text".to_string(), sarif_string(text));
+    serde_json::Value::Object(map)
+}
+
+fn sarif_rule_descriptors() -> Vec<serde_json::Value> {
+    const RULES: &[(&str, &str, &str)] = &[
+        (
+            rules::RULE_CRATE_DEP,
+            "Disallowed crate dependency",
+            "A crate depends on another crate across a layer boundary that the contract does not allow.",
+        ),
+        (
+            rules::RULE_MODULE_DEP,
+            "Disallowed module dependency",
+            "A module imports another module across a layer boundary that the contract does not allow.",
+        ),
+        (
+            rules::RULE_BANNED_API,
+            "Banned API usage",
+            "Source code references an API path listed under contract rules/banned_apis.",
+        ),
+        (
+            rules::RULE_UNCLASSIFIED,
+            "Unclassified crate or module",
+            "A crate or module matches no declared layer (see contract unclassified/mode).",
+        ),
+        (
+            rules::RULE_EXTERNAL_CRATE,
+            "Disallowed external crate",
+            "A crate depends on a third-party crate forbidden by the contract external-crate lists.",
+        ),
+        (
+            rules::RULE_UNSAFE,
+            "Unsafe usage restricted by policy",
+            "An unsafe block, function, or impl is restricted by contract rules/unsafe_policy.",
+        ),
+        (
+            rules::RULE_UNRESOLVED,
+            "Unresolved (incomplete) analysis",
+            "Analysis of a file or item is incomplete; absence of findings there proves nothing (fail-closed).",
+        ),
+    ];
+    RULES
+        .iter()
+        .map(|(id, name, description)| {
+            let mut rule = serde_json::Map::new();
+            rule.insert("id".to_string(), sarif_string(id));
+            rule.insert("name".to_string(), sarif_string(name));
+            rule.insert(
+                "shortDescription".to_string(),
+                sarif_text_object(description),
+            );
+            rule.insert(
+                "helpUri".to_string(),
+                sarif_string("https://github.com/mao2009/architecture-analyzer-rs#rules"),
+            );
+            serde_json::Value::Object(rule)
+        })
+        .collect()
+}
+
+/// Render diagnostics as SARIF 2.1.0 (deterministic key and item order).
+///
+/// Exit codes are unchanged: the caller still maps errors to exit 1 and
+/// strict-mode gaps to exit 2. Unanalyzable inputs surface as AA-RS-008
+/// results here, never as an empty (clean) run.
+fn render_sarif(diagnostics: &[architecture_analyzer::diagnostic::Diagnostic]) -> String {
+    let mut ordered = diagnostics.to_vec();
+    architecture_analyzer::diagnostic::sort_diagnostics(&mut ordered);
+    let results: Vec<serde_json::Value> = ordered
+        .iter()
+        .map(|diagnostic| {
+            let level = match diagnostic.severity {
+                Severity::Error => "error",
+                Severity::Warning => "warning",
+                Severity::Note => "note",
+            };
+            let mut result = serde_json::Map::new();
+            result.insert(
+                "ruleId".to_string(),
+                serde_json::Value::String(diagnostic.rule_id.clone()),
+            );
+            result.insert(
+                "level".to_string(),
+                serde_json::Value::String(level.to_string()),
+            );
+            result.insert(
+                "message".to_string(),
+                sarif_text_object(&diagnostic.message),
+            );
+            if let Some(file) = &diagnostic.file {
+                let mut region = serde_json::Map::new();
+                if let Some(line) = diagnostic.line {
+                    region.insert("startLine".to_string(), serde_json::Value::from(line));
+                }
+                if let Some(column) = diagnostic.column {
+                    region.insert("startColumn".to_string(), serde_json::Value::from(column));
+                }
+                let mut artifact = serde_json::Map::new();
+                artifact.insert("uri".to_string(), serde_json::Value::String(file.clone()));
+                let mut physical = serde_json::Map::new();
+                physical.insert(
+                    "artifactLocation".to_string(),
+                    serde_json::Value::Object(artifact),
+                );
+                if !region.is_empty() {
+                    physical.insert("region".to_string(), serde_json::Value::Object(region));
+                }
+                let mut location = serde_json::Map::new();
+                location.insert(
+                    "physicalLocation".to_string(),
+                    serde_json::Value::Object(physical),
+                );
+                result.insert(
+                    "locations".to_string(),
+                    serde_json::Value::Array(vec![serde_json::Value::Object(location)]),
+                );
+            }
+            let mut properties = serde_json::Map::new();
+            if let Some(package) = &diagnostic.package {
+                properties.insert(
+                    "package".to_string(),
+                    serde_json::Value::String(package.clone()),
+                );
+            }
+            if let Some(module) = &diagnostic.module {
+                properties.insert(
+                    "module".to_string(),
+                    serde_json::Value::String(module.clone()),
+                );
+            }
+            if let Some(contract_ref) = &diagnostic.contract_ref {
+                properties.insert(
+                    "contractRef".to_string(),
+                    serde_json::Value::String(contract_ref.clone()),
+                );
+            }
+            if let Some(evidence) = &diagnostic.evidence {
+                properties.insert(
+                    "evidence".to_string(),
+                    serde_json::Value::String(evidence.clone()),
+                );
+            }
+            if let Some(hint) = &diagnostic.hint {
+                properties.insert("hint".to_string(), serde_json::Value::String(hint.clone()));
+            }
+            if let Some(precision) = &diagnostic.precision {
+                properties.insert(
+                    "precision".to_string(),
+                    sarif_string(&format!("{precision:?}").to_uppercase()),
+                );
+            }
+            if !properties.is_empty() {
+                result.insert(
+                    "properties".to_string(),
+                    serde_json::Value::Object(properties),
+                );
+            }
+            serde_json::Value::Object(result)
+        })
+        .collect();
+    let mut driver = serde_json::Map::new();
+    driver.insert("name".to_string(), sarif_string("cargo-architecture"));
+    driver.insert(
+        "version".to_string(),
+        sarif_string(env!("CARGO_PKG_VERSION")),
+    );
+    driver.insert(
+        "informationUri".to_string(),
+        sarif_string("https://github.com/mao2009/architecture-analyzer-rs"),
+    );
+    driver.insert(
+        "rules".to_string(),
+        serde_json::Value::Array(sarif_rule_descriptors()),
+    );
+    let mut tool = serde_json::Map::new();
+    tool.insert("driver".to_string(), serde_json::Value::Object(driver));
+    let mut run = serde_json::Map::new();
+    run.insert("tool".to_string(), serde_json::Value::Object(tool));
+    run.insert("results".to_string(), serde_json::Value::Array(results));
+    let mut sarif = serde_json::Map::new();
+    sarif.insert("version".to_string(), sarif_string("2.1.0"));
+    sarif.insert(
+        "$schema".to_string(),
+        sarif_string("https://json.schemastore.org/sarif-2.1.0.json"),
+    );
+    sarif.insert(
+        "runs".to_string(),
+        serde_json::Value::Array(vec![serde_json::Value::Object(run)]),
+    );
+    serde_json::to_string_pretty(&serde_json::Value::Object(sarif))
+        .unwrap_or_else(|_| "{\"version\":\"2.1.0\"}".to_string())
 }
 
 fn cmd_check(cli: &Cli, format: Format, strict: bool) -> Result<ExitCode, String> {
@@ -277,6 +487,9 @@ fn cmd_check(cli: &Cli, format: Format, strict: bool) -> Result<ExitCode, String
 }
 
 fn cmd_explain(cli: &Cli, format: Format) -> Result<ExitCode, String> {
+    if matches!(format, Format::Sarif) {
+        return Err("--format sarif is only supported for `check`".to_string());
+    }
     let loaded = load(cli)?;
     let contract = &loaded.contract;
     match format {
@@ -309,11 +522,17 @@ fn cmd_explain(cli: &Cli, format: Format) -> Result<ExitCode, String> {
         Format::Json => {
             println!("{}", serde_json::to_string_pretty(contract).unwrap());
         }
+        Format::Sarif => {
+            unreachable!("sarif rejected above for `explain`");
+        }
     }
     Ok(ExitCode::SUCCESS)
 }
 
 fn cmd_graph(cli: &Cli, format: Format) -> Result<ExitCode, String> {
+    if matches!(format, Format::Sarif) {
+        return Err("--format sarif is only supported for `check`".to_string());
+    }
     let loaded = load(cli)?;
     let graph = build_crate_graph(&loaded.manifest)
         .map_err(|source| format!("cargo metadata failed: {source}"))?;
@@ -345,6 +564,9 @@ fn cmd_graph(cli: &Cli, format: Format) -> Result<ExitCode, String> {
                 })
                 .collect();
             println!("{}", serde_json::to_string_pretty(&edges).unwrap());
+        }
+        Format::Sarif => {
+            unreachable!("sarif rejected above for `graph`");
         }
     }
     Ok(ExitCode::SUCCESS)
