@@ -143,3 +143,63 @@ fn external_glob_stays_unresolved() {
         analysis.unresolved
     );
 }
+
+#[test]
+fn same_scope_duplicate_alias_is_ambiguous_not_last_writer() {
+    // F1 regression: two `use ... as tool;` in one module must NOT resolve
+    // to the last writer. Both bindings are kept, the use stays written,
+    // and an ambiguous-alias marker is emitted (fail-closed).
+    let analysis = analyze_fixture_crate("resolve-alias-dup", "crates/fx_dup", "fx_dup");
+    assert!(
+        analysis
+            .unresolved
+            .iter()
+            .any(|item| item.reason == "ambiguous-alias"),
+        "duplicate alias must emit ambiguous-alias, got: {:?}",
+        analysis.unresolved
+    );
+    let paths: Vec<&str> = analysis
+        .api_usages
+        .iter()
+        .filter(|usage| usage.from_module == "fx_dup")
+        .map(|usage| usage.path.as_str())
+        .collect();
+    assert!(
+        paths.contains(&"tool::make"),
+        "ambiguous use must keep its written path, got: {paths:?}"
+    );
+    assert!(
+        !paths.iter().any(|path| path.starts_with("std::process::")),
+        "must not silently resolve to last writer, got: {paths:?}"
+    );
+}
+
+#[test]
+fn reexport_through_local_alias_records_true_origin() {
+    // F2 regression: `pub use osenv::set_var` (osenv = std::env alias) must
+    // record the true origin so bans and layer attribution see through it.
+    let analysis =
+        analyze_fixture_crate("resolve-alias-reexport", "crates/fx_aliasre", "fx_aliasre");
+    let targets: Vec<&str> = analysis
+        .reexports
+        .iter()
+        .map(|edge| edge.target.as_str())
+        .collect();
+    assert!(
+        targets.contains(&"std::env::set_var"),
+        "re-export target must be alias-resolved, got: {targets:?}"
+    );
+    assert!(
+        !targets.iter().any(|target| target.starts_with("osenv::")),
+        "stale alias path must not remain, got: {targets:?}"
+    );
+    // The `pub use` itself is ban-catchable through the alias.
+    assert!(
+        analysis
+            .api_usages
+            .iter()
+            .any(|usage| usage.path == "std::env::set_var"),
+        "api usage must resolve through the alias, got: {:?}",
+        analysis.api_usages
+    );
+}

@@ -422,6 +422,10 @@ impl<'a> Visit<'_> for FileVisitor<'a> {
         // `collect_use_paths` also keeps the legacy crate-global `aliases`
         // map populated for compatibility.
         let scope_module = current.clone();
+        // Only normalize entries pushed by THIS `use` statement: matching
+        // all historical (scope, alias) entries would let a later duplicate
+        // alias silently clobber an earlier one (fail-open last-writer).
+        let alias_start = self.analysis.scoped_aliases.len();
         collect_use_paths(
             &node.tree,
             String::new(),
@@ -457,7 +461,8 @@ impl<'a> Visit<'_> for FileVisitor<'a> {
                 // Normalize alias originals stored during collection: they
                 // were recorded raw; fix up the matching scoped entry now
                 // that the normalized target is known.
-                for entry in &mut self.analysis.scoped_aliases {
+                // Normalize only this statement's scoped entries (see alias_start).
+                for entry in &mut self.analysis.scoped_aliases[alias_start..] {
                     if entry.scope_module == current
                         && Some(entry.alias.as_str())
                             == rename_by_original.get(raw.as_str()).copied()
@@ -473,21 +478,21 @@ impl<'a> Visit<'_> for FileVisitor<'a> {
             }
         } else if is_pub && is_glob {
             // Glob re-exports stay unresolved by construction (no edges).
-            // Normalize any scoped aliases from this tree (e.g. mixed
-            // `use {a as b, c::*}`) so they hold normalized originals.
+            // Normalize only this statement's scoped aliases (see alias_start).
             for (raw, alias) in &renames {
                 let normalized = normalize_use_path(&current, raw);
-                for entry in &mut self.analysis.scoped_aliases {
+                for entry in &mut self.analysis.scoped_aliases[alias_start..] {
                     if entry.scope_module == current && &entry.alias == alias {
                         entry.original = normalized.clone();
                     }
                 }
             }
         } else {
-            // Plain `use ... as ...`: normalize scoped alias originals.
+            // Plain `use ... as ...`: normalize only this statement's scoped
+            // alias originals (see alias_start).
             for (raw, alias) in &renames {
                 let normalized = normalize_use_path(&current, raw);
-                for entry in &mut self.analysis.scoped_aliases {
+                for entry in &mut self.analysis.scoped_aliases[alias_start..] {
                     if entry.scope_module == current && &entry.alias == alias {
                         entry.original = normalized.clone();
                     }
@@ -844,6 +849,15 @@ fn apply_scoped_aliases(analysis: &mut SourceAnalysis) {
         // rewriting still applies (the alias is orthogonal to the glob),
         // but re-export resolution below skips UNRESOLVED edges.
         rewrite_scoped(&dep.from_module.clone(), &mut dep.to_module, &resolved);
+    }
+    // Re-export targets are written paths too (`pub use bar::Thing` where
+    // `bar` is a local alias): rewrite them through the same resolved map
+    // so downstream resolution sees the true origin instead of a stale
+    // alias (which would miss bans and misattribute layers). Ambiguous
+    // aliases are absent from `resolved`, so their targets stay stale AND
+    // carry the `ambiguous-alias` marker (fail-closed on both sides).
+    for edge in &mut analysis.reexports {
+        rewrite_scoped(&edge.exporting_module.clone(), &mut edge.target, &resolved);
     }
 }
 
