@@ -69,6 +69,14 @@ cargo architecture check --strict  # 未解決の解析をエラー扱いにす�
 | AA-RS-005 | 許可されていない外部 crate | error |
 | AA-RS-006 | ポリシー違反の `unsafe` 使用 | `unsafe_policy.mode` に従う |
 | AA-RS-008 | 解析が不完全（glob import、マクロ、parse 失敗） | warning（`--strict` で error） |
+| AA-RS-009 | 契約の矛盾（allow と deny の衝突、自己 deny、存在しない層参照） | error |
+| AA-RS-010 | 死規約（一致しない allow ルール） | warning（`--strict` で error） |
+| AA-RS-011 | module 依存循環 | error |
+| AA-RS-012 | 未使用の例外（死例外） | warning（`--strict` で error） |
+
+正準のタイトル・重大度・説明は
+`crates/architecture-analyzer/src/diagnostic.rs`（`RULE_REGISTRY`）に定義する。
+AA-RS-007 は意図的に未割当。
 
 ## リポジトリ構成
 

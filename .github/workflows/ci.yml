@@ -55,7 +55,7 @@ jobs:
           sarif=$?
           rm -rf /tmp/aa-strict-probe
           test "$human" -eq 1 && test "$sarif" -eq 1
-          python3 -c "import json; d=json.load(open('/tmp/aa-probe.sarif')); assert d['version']=='2.1.0'; assert any(r['ruleId']=='AA-RS-001' for r in d['runs'][0]['results']); assert len(d['runs'][0]['tool']['driver']['rules'])==7"
+          python3 -c "import json; d=json.load(open('/tmp/aa-probe.sarif')); assert d['version']=='2.1.0'; assert any(r['ruleId']=='AA-RS-001' for r in d['runs'][0]['results']); assert len(d['runs'][0]['tool']['driver']['rules'])==11"
           rm -f /tmp/aa-probe.sarif
   msrv:
     runs-on: ubuntu-latest

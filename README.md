@@ -99,6 +99,14 @@ Machine-readable schema: [schemas/architecture-contract.schema.json](schemas/arc
 | AA-RS-005 | Disallowed external crate | error |
 | AA-RS-006 | `unsafe` restricted by policy | per `unsafe_policy.mode` |
 | AA-RS-008 | Analysis incomplete (glob import, macro, parse failure) | warning (error under `--strict`) |
+| AA-RS-009 | Contract contradiction (allow vs deny, self-deny, dangling layer) | error |
+| AA-RS-010 | Dead policy (unused allow rule) | warning (error under `--strict`) |
+| AA-RS-011 | Module dependency cycle | error |
+| AA-RS-012 | Unused exception (dead exception) | warning (error under `--strict`) |
+
+Canonical titles, severities, and descriptions live in
+`crates/architecture-analyzer/src/diagnostic.rs` (`RULE_REGISTRY`); SARIF
+`ruleDescriptors` are generated from that registry. AA-RS-007 is intentionally unassigned.
 
 ## Repository layout
 
