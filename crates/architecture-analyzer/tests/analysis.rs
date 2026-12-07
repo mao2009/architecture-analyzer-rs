@@ -269,6 +269,7 @@ fn external_crate_lists_are_enforced() {
         kind: DependencyKind::Normal,
         optional: false,
         target_specific: false,
+        features: Vec::new(),
     };
     graph.edges.push(edge("openssl"));
     graph.edges.push(edge("mystery_crate"));

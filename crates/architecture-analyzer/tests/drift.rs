@@ -44,6 +44,7 @@ fn edge(from: &str, to: &str) -> DependencyEdge {
         kind: DependencyKind::Normal,
         optional: false,
         target_specific: false,
+        features: Vec::new(),
     }
 }
 

@@ -1,0 +1,12 @@
+{
+  "schema_version": 1,
+  "layers": [
+    { "name": "lib", "crates": ["fx_lib_feat"] },
+    { "name": "app", "crates": ["fx_consumer_feat"] }
+  ],
+  "rules": {
+    "allow": [{ "from": "app", "to": "lib" }],
+    "unsafe_policy": { "mode": "deny" }
+  },
+  "unclassified": { "mode": "deny" }
+}
