@@ -691,11 +691,15 @@ impl<'a> Visit<'_> for FileVisitor<'a> {
             }
             self.mod_stack.pop();
         } else {
-            self.analysis.modules.push(DiscoveredModule {
-                path: child,
-                file: self.file.clone(),
-                is_inline: false,
-            });
+            // A non-inline declaration without a discovered file is NOT
+            // recorded here: `analysis.modules` must contain only
+            // file-backed (or inline) modules so that
+            // `check_missing_module_files` can tell a declared-but-absent
+            // module apart from one the file scan actually found.
+            // Recording the declaration itself would make the missing-file
+            // check vacuously pass (every declaration would "discover"
+            // its own target). The `ModDeclaration` dependency edge above
+            // still records the declaration for the check to inspect.
         }
     }
 
@@ -1686,8 +1690,9 @@ fn check_glob_reexports(analysis: &mut SourceAnalysis) {
 /// build nor be resolved; the written path alone must not read as clean.
 ///
 /// The manifest is parsed best-effort (line-based section scan over all
-/// `[*-dependencies]` tables, extern name = table key): an unparseable
-/// manifest simply yields no markers rather than noise.
+/// `[*-dependencies]` tables, extern name = table key or table-form header
+/// name): when the manifest is unreadable the declared set is empty, so
+/// every external `use` is flagged fail-closed (markers, never silence).
 fn check_undeclared_externals(analysis: &mut SourceAnalysis, crate_name: &str, crate_dir: &Path) {
     let declared = declared_extern_names(crate_dir);
     let mut marks: std::collections::BTreeSet<(PathBuf, u32, String)> =
@@ -1719,16 +1724,56 @@ fn check_undeclared_externals(analysis: &mut SourceAnalysis, crate_name: &str, c
     }
 }
 
+/// Crate name declared by a table-form dependency section header, if any.
+///
+/// `section` is the lowercased `[...]` header without brackets
+/// (`dependencies.my-dep`, `target.'cfg(unix)'.dependencies.foo`,
+/// `workspace.dependencies.bar`). The last dotted component is the
+/// dependency's extern name — Cargo's table-form spelling of the same key
+/// an inline `[dependencies]` table would carry — unless it is a section
+/// keyword (`dependencies`, `dev-dependencies`, `build-dependencies`,
+/// `workspace`, `target`, `cfg(..)`), which names no crate. Anything that
+/// cannot be a crate name (parentheses, spaces, operators from `cfg(..)`
+/// expressions) is rejected the same way. `-` normalizes to `_` exactly
+/// as Cargo does for extern names.
+fn header_dep_name(section: &str) -> Option<String> {
+    let last = section.split('.').map(str::trim).next_back().unwrap_or("");
+    let name = last.trim().trim_matches('"').trim_matches('\'').trim();
+    if name.is_empty() {
+        return None;
+    }
+    let lower = name.to_lowercase();
+    if matches!(
+        lower.as_str(),
+        "dependencies" | "dev-dependencies" | "build-dependencies" | "workspace" | "target"
+    ) {
+        return None;
+    }
+    if lower == "cfg" || lower.starts_with("cfg(") || lower.starts_with("cfg ") {
+        return None;
+    }
+    if !name
+        .chars()
+        .all(|c| c.is_alphanumeric() || c == '-' || c == '_')
+    {
+        return None;
+    }
+    Some(name.replace('-', "_"))
+}
+
 /// Best-effort extern names from the crate manifest: keys of every
 /// `[*-dependencies]` table (`[dependencies]`, `[dev-dependencies]`,
 /// `[target.*.dependencies]`, `[dependencies.name]`), where the key is the
 /// name source code imports (renames via `package =` keep their key, and
 /// `-` normalizes to `_` exactly as Cargo does for extern names).
-/// Workspace-inherited dependencies (`foo.workspace = true`) resolve
-/// through the nearest ancestor manifest with a `[workspace]` section
-/// (`[workspace.dependencies]`). Manifest metadata keys (`package`,
-/// `version`, `features`, ...) are never extern names. Returns an empty
-/// set when the manifest is unreadable.
+/// Table-form headers (`[dependencies.name]`,
+/// `[target.'cfg(..)'.dependencies.name]`, `[workspace.dependencies.name]`)
+/// declare the trailing component directly. Workspace-inherited dependencies
+/// (`foo.workspace = true`) resolve through the nearest ancestor manifest
+/// with a `[workspace]` section (`[workspace.dependencies]`). Manifest
+/// metadata keys (`package`, `version`, `features`, ...) are never extern
+/// names. Returns an empty set when the manifest is unreadable, which
+/// fail-closed flags every external `use` (see `check_undeclared_externals`).
 fn declared_extern_names(crate_dir: &Path) -> std::collections::BTreeSet<String> {
     const META_KEYS: &[&str] = &[
         "package",
@@ -1773,6 +1818,20 @@ fn declared_extern_names(crate_dir: &Path) -> std::collections::BTreeSet<String>
                         )
                     })
                 };
+                // Table-form headers declare the dependency in the header
+                // itself: `[dependencies.my-dep]` (with `version` inside),
+                // `[target.'cfg(..)'.dependencies.foo]`, and
+                // `[workspace.dependencies.bar]` carry no `name = ...` key
+                // line, so without this the dep name is never inserted and
+                // a real `use` of it misfires as `undeclared-external`.
+                // The last dotted component is the crate name unless it is
+                // a section keyword (`dependencies`, `workspace`, `target`,
+                // `cfg(..)`, ...), which carries no crate.
+                if in_deps {
+                    if let Some(name) = header_dep_name(&section) {
+                        names.insert(name);
+                    }
+                }
                 continue;
             }
             if !in_deps {
@@ -2182,6 +2241,218 @@ mod tests {
                 .iter()
                 .any(|item| item.reason == "cfg-gated"),
             "{analysis:?}"
+        );
+    }
+
+    /// Build a crate dir with the given manifest text and source files, run
+    /// the real analysis, and return it. Unique per call so parallel tests
+    /// never share a directory.
+    fn analyze_crate_files(
+        crate_name: &str,
+        manifest: Option<&str>,
+        files: &[(&str, &str)],
+    ) -> SourceAnalysis {
+        static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1000);
+        let id = COUNTER.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let dir = std::env::temp_dir().join(format!("aa-rs-files-{id}-{}", std::process::id()));
+        let crate_dir = dir.join(crate_name);
+        std::fs::create_dir_all(crate_dir.join("src")).unwrap();
+        if let Some(manifest) = manifest {
+            std::fs::write(crate_dir.join("Cargo.toml"), manifest).unwrap();
+        }
+        for (name, code) in files {
+            std::fs::write(crate_dir.join("src").join(name), code).unwrap();
+        }
+        let analysis = analyze_crate_sources(crate_name, &crate_dir).unwrap();
+        std::fs::remove_dir_all(&dir).ok();
+        analysis
+    }
+
+    // F1 (MERGE_BLOCKER): a declared non-inline `mod` with no discovered
+    // file must be a non-clean failure (`missing-module-file` marker), never
+    // silent. The sibling positive pins the fix the other way: a declared
+    // `mod` WITH its file stays silent (no false positive from the
+    // declaration-vs-discovery split).
+    #[test]
+    fn missing_module_file_is_flagged_never_silent() {
+        let analysis = analyze_crate_files("demo", None, &[("lib.rs", "mod foo;\n")]);
+        assert!(
+            analysis
+                .unresolved
+                .iter()
+                .any(|item| item.reason == "missing-module-file"
+                    && item.detail.contains("demo::foo")),
+            "{analysis:?}"
+        );
+    }
+
+    #[test]
+    fn present_module_file_stays_silent() {
+        let analysis = analyze_crate_files(
+            "demo",
+            None,
+            &[("lib.rs", "mod foo;\n"), ("foo.rs", "pub fn f() {}\n")],
+        );
+        assert!(
+            !analysis
+                .unresolved
+                .iter()
+                .any(|item| item.reason == "missing-module-file"),
+            "{analysis:?}"
+        );
+    }
+
+    // F2 (MERGE_BLOCKER): table-form dependency headers declare the dep in
+    // the header itself. Every form below must land in the declared set
+    // (no false `undeclared-external`), while bare section keywords must
+    // never become crate names. Inline `key = value` rows keep working.
+    #[test]
+    fn table_form_headers_declare_extern_names() {
+        static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let id = COUNTER.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let dir = std::env::temp_dir().join(format!("aa-rs-manifest-{id}-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        // Inline-table coverage (pre-existing behavior, must keep working).
+        std::fs::write(
+            dir.join("Cargo.toml"),
+            "[package]\nname = \"demo\"\nversion = \"0.1.0\"\n\n\
+             [dependencies]\ninline_dep = \"1\"\n",
+        )
+        .unwrap();
+        let names = declared_extern_names(&dir);
+        assert!(names.contains("inline_dep"), "{names:?}");
+        // `[dependencies.my-dep]` with `version` inside: the header names
+        // the crate (`-` normalizes to `_` as Cargo does).
+        std::fs::write(
+            dir.join("Cargo.toml"),
+            "[package]\nname = \"demo\"\nversion = \"0.1.0\"\n\n\
+             [dependencies.my-dep]\nversion = \"1\"\n",
+        )
+        .unwrap();
+        let names = declared_extern_names(&dir);
+        assert!(names.contains("my_dep"), "{names:?}");
+        assert!(!names.contains("version"), "{names:?}");
+        // `[target.'cfg(..)'.dependencies.foo]`: the trailing component is
+        // the crate; `cfg(..)` and `target` are keywords, never crates.
+        std::fs::write(
+            dir.join("Cargo.toml"),
+            "[package]\nname = \"demo\"\nversion = \"0.1.0\"\n\n\
+             [target.'cfg(unix)'.dependencies.tdep]\nversion = \"1\"\n",
+        )
+        .unwrap();
+        let names = declared_extern_names(&dir);
+        assert!(names.contains("tdep"), "{names:?}");
+        assert!(!names.contains("target"), "{names:?}");
+        // Bare dependency tables declare nothing by themselves.
+        std::fs::write(
+            dir.join("Cargo.toml"),
+            "[package]\nname = \"demo\"\nversion = \"0.1.0\"\n\n\
+             [target.cfg(unix).dependencies]\n[tdep2]\n",
+        )
+        .unwrap();
+        let names = declared_extern_names(&dir);
+        assert!(!names.contains("dependencies"), "{names:?}");
+        assert!(!names.contains("target"), "{names:?}");
+        assert!(!names.contains("cfg(unix)"), "{names:?}");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn workspace_table_form_declares_extern_name() {
+        static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let id = COUNTER.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let dir = std::env::temp_dir().join(format!("aa-rs-workspace-{id}-{}", std::process::id()));
+        let member = dir.join("member");
+        std::fs::create_dir_all(&member).unwrap();
+        // `[workspace.dependencies.wdep]` table form in the workspace root.
+        std::fs::write(
+            dir.join("Cargo.toml"),
+            "[workspace]\nmembers = [\"member\"]\n\n\
+             [workspace.dependencies]\nwdep_inline = \"1\"\n\n\
+             [workspace.dependencies.wdep_table]\nversion = \"1\"\n",
+        )
+        .unwrap();
+        std::fs::write(
+            member.join("Cargo.toml"),
+            "[package]\nname = \"member\"\nversion = \"0.1.0\"\n",
+        )
+        .unwrap();
+        let names = declared_extern_names(&member);
+        assert!(names.contains("wdep_inline"), "{names:?}");
+        assert!(names.contains("wdep_table"), "{names:?}");
+        assert!(!names.contains("workspace"), "{names:?}");
+        assert!(!names.contains("dependencies"), "{names:?}");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn table_form_dep_use_is_not_undeclared_external() {
+        let manifest = "[package]\nname = \"demo\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n\
+            [dependencies.my-dep]\nversion = \"1\"\n\n\
+            [target.'cfg(unix)'.dependencies.tdep]\nversion = \"1\"\n";
+        let analysis = analyze_crate_files(
+            "demo",
+            Some(manifest),
+            &[(
+                "lib.rs",
+                "use my_dep::thing;\nuse tdep::other;\nuse phantom_dep::gadget;\n",
+            )],
+        );
+        // Table-form deps are declared: no false positive ...
+        assert!(
+            !analysis
+                .unresolved
+                .iter()
+                .any(|item| item.reason == "undeclared-external"
+                    && (item.detail.contains("my_dep") || item.detail.contains("'tdep'"))),
+            "{analysis:?}"
+        );
+        // ... while a genuinely undeclared crate still fails closed.
+        assert!(
+            analysis
+                .unresolved
+                .iter()
+                .any(|item| item.reason == "undeclared-external"
+                    && item.detail.contains("phantom_dep")),
+            "{analysis:?}"
+        );
+    }
+
+    // F3 (MERGE_BLOCKER): an unreadable manifest is fail-closed. The
+    // declared set is empty, so every external `use` gets an
+    // `undeclared-external` marker (never silence). A directory in place of
+    // the manifest deterministically exercises the same `read_to_string`
+    // failure branch as a permission-denied file, on every user (including
+    // root, for whom `chmod 000` stays readable) and platform.
+    #[test]
+    fn unreadable_manifest_is_fail_closed_not_silent() {
+        static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let id = COUNTER.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let dir =
+            std::env::temp_dir().join(format!("aa-rs-unreadable-{id}-{}", std::process::id()));
+        let crate_dir = dir.join("demo");
+        std::fs::create_dir_all(crate_dir.join("src")).unwrap();
+        // Unreadable manifest: a directory fails `read_to_string` exactly
+        // like a permission-denied file.
+        std::fs::create_dir(crate_dir.join("Cargo.toml")).unwrap();
+        std::fs::write(
+            crate_dir.join("src").join("lib.rs"),
+            "use phantom_dep::gadget;\n",
+        )
+        .unwrap();
+        assert!(
+            std::fs::read_to_string(crate_dir.join("Cargo.toml")).is_err(),
+            "precondition: the manifest stand-in must not be readable as a file"
+        );
+        let analysis = analyze_crate_sources("demo", &crate_dir).unwrap();
+        std::fs::remove_dir_all(&dir).ok();
+        assert!(
+            analysis
+                .unresolved
+                .iter()
+                .any(|item| item.reason == "undeclared-external"
+                    && item.detail.contains("phantom_dep")),
+            "unreadable manifest must flag externals, never stay silent: {analysis:?}"
         );
     }
 }

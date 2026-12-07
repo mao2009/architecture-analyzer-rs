@@ -89,11 +89,14 @@ established semantic; every item below is a new `UnresolvedUsage` marker
 - **Undeclared externals (`undeclared-external`)**: a `use` whose head
   crate is neither the current crate, `crate`/`self`/`super`,
   `std`/`core`/`alloc`, nor a dependency key from the crate manifest
-  (all `[*-dependencies]` tables, `-` normalized to `_` as Cargo does,
+  (all `[*-dependencies]` tables including table-form headers like
+  `[dependencies.my-dep]`, `[target.'cfg(..)'.dependencies.foo]`, and
+  `[workspace.dependencies.bar]`, `-` normalized to `_` as Cargo does,
   plus `[workspace.dependencies]` through the nearest `[workspace]`
   ancestor for `foo.workspace = true` inheritance) is unresolvable and
   flagged; the manifest scan is best-effort line-based and an unreadable
-  manifest simply yields no markers rather than noise.
+  manifest fails closed (empty declared set, so every external `use` gets
+  a marker, never silence).
 - **Generated code (`build-script`, `include-macro`, `macro-expansion`)**:
   a present `build.rs`, any `include!` invocation, macro definitions, and
   non-benign macro invocations are inventoried as gaps. Macro bodies are

@@ -1,6 +1,6 @@
 {
   "schema_version": 1,
-  "layers": [{ "name": "app", "crates": ["fx_shadow", "fx_gre", "fx_gen"] }],
+  "layers": [{ "name": "app", "crates": ["fx_shadow", "fx_gre", "fx_gen", "my-dep", "tdep", "wdep"] }],
   "rules": {
     "allow": [],
     "banned_apis": [

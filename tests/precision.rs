@@ -10,7 +10,14 @@
 //!   marker, while the ban through the alias is still caught);
 //! - a banned API smuggled through a glob re-export (`glob-reexport`
 //!   marker, never silently attributed);
-//! - a `use` of an undeclared external crate (`undeclared-external`);
+//! - a `use` of an undeclared external crate (`undeclared-external`), with
+//!   table-form dependency headers (`[dependencies.my-dep]`,
+//!   `[target.'cfg(..)'.dependencies.foo]`, `[workspace.dependencies.bar]`)
+//!   proving no false positives, and an unreadable manifest failing closed
+//!   (unit-tested in `rust_analysis`, since the CLI cannot reach `cargo
+//!   metadata` with an unreadable member manifest);
+//! - a declared non-inline `mod` with no file on disk
+//!   (`missing-module-file`, never silently clean);
 //! - generated-code gaps: `build.rs`, `include!`, macro definitions and
 //!   invocations (`build-script`, `include-macro`, `macro-expansion`);
 //! - module-cycle accuracy and determinism (checked ONLY here, not in any
@@ -24,7 +31,7 @@
 //! PRECISION_REPO_ROOT=$PWD rustc --edition 2021 --test tests/precision.rs -o /tmp/precision && /tmp/precision
 //! ```
 //!
-//! Fixture workspaces under `tests/fixtures/precision-{chain,gaps,cycle}`
+//! Fixture workspaces under `tests/fixtures/precision-{chain,gaps,cycle,missing}`
 //! are lockfile-free by repo convention
 //! (`tests/fixtures/**/Cargo.lock` in `.gitignore`) and are copied to a
 //! temp dir before every run so the committed fixtures are never mutated.
@@ -257,6 +264,54 @@ fn undeclared_external_use_is_unresolved() {
     assert_eq!(
         strict_code, 2,
         "strict mode must fail closed on the undeclared-external gap: {strict_out}"
+    );
+}
+
+#[test]
+fn table_form_deps_are_declared_no_false_positive() {
+    // `fx_gre` uses `my_dep` (`[dependencies.my-dep]`), `tdep`
+    // (`[target.'cfg(..)'.dependencies.tdep]`), and `wdep`
+    // (`[workspace.dependencies.wdep]`, inherited): every table form must
+    // resolve as declared, so the only `undeclared-external` marker in the
+    // whole workspace is the genuinely undeclared `phantom_dep`.
+    let (_dir, manifest, contract) = stage_fixture("precision-gaps", "tableform");
+    let (code, stdout, _) = run_cli(&manifest, &contract, &["--format", "json"]);
+    assert_ne!(code, 0, "fixture must be non-clean: {stdout}");
+    assert!(
+        stdout.contains("phantom_dep") && stdout.contains("undeclared-external"),
+        "genuinely undeclared crate must still be flagged: {stdout}"
+    );
+    let hits = count_occurrences(&stdout, "undeclared-external");
+    assert_eq!(
+        hits, 1,
+        "exactly one undeclared-external marker (phantom_dep); table-form deps must not misfire: {stdout}"
+    );
+    assert!(
+        !stdout.contains("my_dep") && !stdout.contains("tdep") && !stdout.contains("wdep"),
+        "table-form dependency names must not appear in any diagnostic: {stdout}"
+    );
+}
+
+#[test]
+fn missing_module_file_is_flagged_never_silent() {
+    // `fx_missing` declares a non-inline `mod foo;` with no `foo.rs` or
+    // `foo/mod.rs` on disk: the body was never analyzed, so the check must
+    // be non-clean with a `missing-module-file` marker, never a silent pass.
+    let (_dir, manifest, contract) = stage_fixture("precision-missing", "missing");
+    let (code, stdout, _) = run_cli(&manifest, &contract, &["--format", "json"]);
+    assert!(
+        stdout.contains("missing-module-file") && stdout.contains("fx_missing::foo"),
+        "missing module file must emit a gap marker, never silence (exit {code}): {stdout}"
+    );
+    let (strict_code, strict_out, _) =
+        run_cli(&manifest, &contract, &["--format", "json", "--strict"]);
+    assert_eq!(
+        strict_code, 2,
+        "strict mode must fail closed on the missing-module-file gap: {strict_out}"
+    );
+    assert!(
+        strict_out.contains("missing-module-file"),
+        "missing-module-file marker must survive in strict mode: {strict_out}"
     );
 }
 

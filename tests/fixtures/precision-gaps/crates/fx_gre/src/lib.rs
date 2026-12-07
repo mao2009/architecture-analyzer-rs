@@ -24,3 +24,21 @@ pub mod stray {
         gadget();
     }
 }
+
+pub mod declared {
+    //! Every `use` below names a dependency declared in table form:
+    //! `[dependencies.my-dep]`, `[target.'cfg(..)'.dependencies.tdep]`,
+    //! and `[workspace.dependencies.wdep]` (inherited with
+    //! `workspace = true`). None of them may misfire as
+    //! `undeclared-external` (no false positives); only the undeclared
+    //! `phantom_dep` above is flagged.
+    use my_dep::thing;
+    use tdep::other;
+    use wdep::ws_item;
+
+    pub fn go() {
+        thing();
+        other();
+        ws_item();
+    }
+}
