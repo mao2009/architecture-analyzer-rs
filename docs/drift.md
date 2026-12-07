@@ -4,9 +4,8 @@ Lane A (R2, GitHub issue #2). Implementation:
 `crates/architecture-analyzer/src/drift.rs` (`check_drift`),
 tests in `crates/architecture-analyzer/tests/drift.rs`,
 fixtures in `tests/fixtures/drift-*/`.
-The module is intentionally not wired into `lib.rs` / `rules::check` yet;
-parallel R2 lanes each add a module without conflicting on the crate root,
-and the supervisor wires them together at merge time.
+The module is wired into `lib.rs` (`pub mod drift`) and invoked from
+`rules::check`, so drift findings ship with every `check` run.
 
 ## Rule IDs
 
@@ -76,5 +75,3 @@ message), so repeated runs over the same workspace are byte-identical.
   `allow` is exercised; only crate-level manifest edges are. A permission used
   solely through a path the manifest graph cannot see would read as dead.
 - `banned_apis` duplicates/overlaps and empty-layer analysis are out of scope.
-- Drift findings are not yet surfaced through `rules::check` or the CLI;
-  wiring is left to the R2 merge.

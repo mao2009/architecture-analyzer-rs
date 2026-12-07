@@ -1,11 +1,9 @@
 //! Contract drift detection: dead policy and contradiction checks.
 //!
-//! Lane A (R2, GitHub issue #2) owns this file. It is intentionally **not**
-//! wired into `lib.rs`: parallel R2 lanes each add a module without
-//! conflicting on the crate root, and the supervisor wires the modules
-//! together at merge time. Integration tests load this file by path
-//! (`#[path = "../src/drift.rs"]`), so only absolute crate paths are used
-//! here (never `crate::`, which would resolve to the test crate).
+//! Lane A (R2, GitHub issue #2) owns this file. It is wired into the engine
+//! via `lib.rs` (`pub mod drift`) and `rules::check` (see the call site).
+//! Tests import it as `architecture_analyzer::drift::...`, so intra-crate
+//! paths use `crate::` in the usual way.
 //!
 //! Rule IDs:
 //! - `AA-RS-009` (contradiction, always `Error`): the contract disagrees
