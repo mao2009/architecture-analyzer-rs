@@ -1,0 +1,16 @@
+{
+  "schema_version": 1,
+  "layers": [{ "name": "app", "crates": ["fx_shadow", "fx_gre", "fx_gen", "my-dep", "tdep", "wdep"] }],
+  "rules": {
+    "allow": [],
+    "banned_apis": [
+      {
+        "path": "std::env::set_var",
+        "layers": ["app"],
+        "reason": "No global env mutation in app."
+      }
+    ],
+    "unsafe_policy": { "mode": "deny" }
+  },
+  "unclassified": { "mode": "deny" }
+}
