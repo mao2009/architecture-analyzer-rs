@@ -312,20 +312,111 @@ fn line_of(span: proc_macro2::Span) -> (u32, u32) {
     (span.start().line as u32, span.start().column as u32)
 }
 
+/// True if any attribute is `#[cfg(..)]` or `#[cfg_attr(..)]`: the item is
+/// conditionally compiled, so gating is not resolved (fail-closed marker).
+fn has_cfg_gate(attrs: &[syn::Attribute]) -> bool {
+    attrs
+        .iter()
+        .any(|attr| attr.path().is_ident("cfg") || attr.path().is_ident("cfg_attr"))
+}
+
+/// True for `#[path = ".."]` or `#[cfg_attr(.., path = "..")]` (best-effort).
+/// The `cfg_attr` condition itself is not evaluated; any `path =` inside
+/// `cfg_attr` is treated as a non-standard layout override.
+fn has_path_attr(attrs: &[syn::Attribute]) -> bool {
+    attrs.iter().any(|attr| {
+        if attr.path().is_ident("path") {
+            matches!(attr.meta, syn::Meta::NameValue(_))
+        } else if attr.path().is_ident("cfg_attr") {
+            match &attr.meta {
+                syn::Meta::List(list) => {
+                    let tokens = list.tokens.to_string();
+                    tokens.contains("path") && tokens.contains('=')
+                }
+                _ => false,
+            }
+        } else {
+            false
+        }
+    })
+}
+
+/// Attributes of any `syn::Item` variant (empty for verbatim/unknown).
+fn item_attrs(item: &syn::Item) -> &[syn::Attribute] {
+    match item {
+        syn::Item::Const(item) => &item.attrs,
+        syn::Item::Enum(item) => &item.attrs,
+        syn::Item::ExternCrate(item) => &item.attrs,
+        syn::Item::Fn(item) => &item.attrs,
+        syn::Item::ForeignMod(item) => &item.attrs,
+        syn::Item::Impl(item) => &item.attrs,
+        syn::Item::Macro(item) => &item.attrs,
+        syn::Item::Mod(item) => &item.attrs,
+        syn::Item::Static(item) => &item.attrs,
+        syn::Item::Struct(item) => &item.attrs,
+        syn::Item::Trait(item) => &item.attrs,
+        syn::Item::TraitAlias(item) => &item.attrs,
+        syn::Item::Type(item) => &item.attrs,
+        syn::Item::Union(item) => &item.attrs,
+        syn::Item::Use(item) => &item.attrs,
+        _ => &[],
+    }
+}
+
 impl<'a> Visit<'_> for FileVisitor<'a> {
+    fn visit_file(&mut self, node: &syn::File) {
+        // `#![cfg(..)]` at the file top gates the whole file.
+        if !has_cfg_gate(&node.attrs) {
+            syn::visit::visit_file(self, node);
+            return;
+        }
+        if let Some(attr) = node
+            .attrs
+            .iter()
+            .find(|attr| attr.path().is_ident("cfg") || attr.path().is_ident("cfg_attr"))
+        {
+            let (line, _) = line_of(attr.path().span());
+            self.analysis.unresolved.push(UnresolvedUsage {
+                file: self.file.clone(),
+                line,
+                reason: "cfg-gated".to_string(),
+                detail: "file has a #![cfg(..)] gate; all branches analyzed as written, gating not resolved"
+                    .to_string(),
+            });
+        }
+        syn::visit::visit_file(self, node);
+    }
+
+    fn visit_item(&mut self, node: &syn::Item) {
+        // `#[cfg]` / `#[cfg_attr]` on any item: record the gate (fail-closed)
+        // but still analyze the item as written (all branches analyzed).
+        if let Some(attr) = item_attrs(node)
+            .iter()
+            .find(|attr| attr.path().is_ident("cfg") || attr.path().is_ident("cfg_attr"))
+        {
+            let (line, _) = line_of(attr.path().span());
+            self.analysis.unresolved.push(UnresolvedUsage {
+                file: self.file.clone(),
+                line,
+                reason: "cfg-gated".to_string(),
+                detail:
+                    "item is #[cfg]-gated; all branches analyzed as written, gating not resolved"
+                        .to_string(),
+            });
+        }
+        syn::visit::visit_item(self, node);
+    }
+
     fn visit_item_mod(&mut self, node: &syn::ItemMod) {
         let (line, _) = line_of(node.mod_token.span);
         let name = node.ident.to_string();
         let parent = self.current_module();
         let child = format!("{parent}::{name}");
-        // `#[path]` overrides the default file layout; record the declared
-        // module regardless and flag path-attribute cases for attention.
-        // `#[path = "..."]` is a `Meta::NameValue`; only the direct form is
-        // detected. `#[cfg_attr(..., path = "...")]` is not (documented in
-        // docs/limitations.md): a residual best-effort gap, flagged here.
-        let has_path_attr = node.attrs.iter().any(|attr| {
-            attr.path().is_ident("path") && matches!(attr.meta, syn::Meta::NameValue(_))
-        });
+        // `#[path]` (or `#[cfg_attr(.., path = ..)]`) overrides the default
+        // file layout; record the declared module regardless and flag
+        // path-attribute cases for attention. The `cfg_attr` condition is
+        // not evaluated (best effort): any `path =` inside is flagged.
+        let has_path_attr = has_path_attr(&node.attrs);
         self.analysis.module_dependencies.push(ModuleDependency {
             from_module: parent,
             to_module: child.clone(),

@@ -43,6 +43,10 @@ pub struct DependencyEdge {
     pub kind: DependencyKind,
     pub optional: bool,
     pub target_specific: bool,
+    /// Cargo feature list requested for this edge (`features = [...]`).
+    /// Recorded as declared; feature unification across the workspace is
+    /// not modeled (fail-closed: gating effects are out of scope).
+    pub features: Vec<String>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -131,6 +135,8 @@ pub fn build_crate_graph(manifest_path: &Path) -> Result<CrateGraph, CargoGraphE
                 .rename
                 .clone()
                 .unwrap_or_else(|| dependency.name.replace('-', "_"));
+            let mut features = dependency.features.clone();
+            features.sort();
             graph.edges.push(DependencyEdge {
                 from_crate: from_lib.clone(),
                 to_extern_name: extern_name,
@@ -138,6 +144,7 @@ pub fn build_crate_graph(manifest_path: &Path) -> Result<CrateGraph, CargoGraphE
                 kind,
                 optional: dependency.optional,
                 target_specific: dependency.target.is_some(),
+                features,
             });
         }
         let _ = &package_to_lib;
@@ -192,12 +199,20 @@ pub fn build_crate_graph(manifest_path: &Path) -> Result<CrateGraph, CargoGraphE
     }
 
     graph.edges.sort_by(|a, b| {
-        (&a.from_crate, &a.to_package, &a.kind, &a.to_extern_name).cmp(&(
-            &b.from_crate,
-            &b.to_package,
-            &b.kind,
-            &b.to_extern_name,
-        ))
+        (
+            &a.from_crate,
+            &a.to_package,
+            &a.kind,
+            &a.to_extern_name,
+            &a.features,
+        )
+            .cmp(&(
+                &b.from_crate,
+                &b.to_package,
+                &b.kind,
+                &b.to_extern_name,
+                &b.features,
+            ))
     });
     Ok(graph)
 }

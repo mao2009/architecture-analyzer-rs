@@ -1,0 +1,7 @@
+[package]
+name = "fx_consumer_feat"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+fx_lib_feat = { path = "../fx_lib_feat", features = ["extra"] }
