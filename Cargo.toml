@@ -8,8 +8,9 @@ resolver = "2"
 
 [workspace.package]
 edition = "2021"
-rust-version = "1.70"
+rust-version = "1.89"
 license = "MIT"
+repository = "https://github.com/mao2009/architecture-analyzer-rs"
 
 [workspace.dependencies]
 serde = { version = "1", features = ["derive"] }

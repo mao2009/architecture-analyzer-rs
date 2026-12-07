@@ -1373,17 +1373,11 @@ fn longest_reexport_prefix<'a>(
     let mut best: Option<(&String, String)> = None;
     for key in map.keys() {
         if path == key.as_str() {
-            if best
-                .as_ref()
-                .map_or(true, |(prev, _)| key.len() > prev.len())
-            {
+            if best.as_ref().is_none_or(|(prev, _)| key.len() > prev.len()) {
                 best = Some((key, String::new()));
             }
         } else if let Some(suffix) = path.strip_prefix(&format!("{key}::")) {
-            if best
-                .as_ref()
-                .map_or(true, |(prev, _)| key.len() > prev.len())
-            {
+            if best.as_ref().is_none_or(|(prev, _)| key.len() > prev.len()) {
                 best = Some((key, suffix.to_string()));
             }
         }

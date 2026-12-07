@@ -33,7 +33,7 @@ and [docs/rule-mapping.md](docs/rule-mapping.md) for the C# ↔ Rust corresponde
 
 ## Install
 
-Requires Rust 1.70+ (stable).
+Requires Rust 1.89+ (stable).
 
 ```sh
 cargo install --path crates/cargo-architecture
