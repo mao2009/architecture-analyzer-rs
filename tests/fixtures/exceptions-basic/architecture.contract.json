@@ -1,0 +1,22 @@
+{
+  "schema_version": 1,
+  "layers": [
+    { "name": "db", "crates": ["fx_db"] },
+    { "name": "ui", "crates": ["fx_ui"] }
+  ],
+  "rules": {
+    "allow": [],
+    "deny": [{ "from": "ui", "to": "db", "reason": "UI must not touch the database directly." }],
+    "unsafe_policy": { "mode": "deny" }
+  },
+  "unclassified": { "mode": "deny" },
+  "exceptions": [
+    {
+      "rule_id": "AA-RS-002",
+      "package": "fx_ui",
+      "module": "fx_ui",
+      "file": "crates/fx_ui/src/lib.rs",
+      "reason": "Temporary migration shim; remove by 2026-Q3 (reviewed in arch review)."
+    }
+  ]
+}

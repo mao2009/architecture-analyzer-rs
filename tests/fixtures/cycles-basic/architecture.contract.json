@@ -1,0 +1,11 @@
+{
+  "schema_version": 1,
+  "layers": [
+    { "name": "cycle", "crates": ["fx_cycle"] }
+  ],
+  "rules": {
+    "allow": [],
+    "unsafe_policy": { "mode": "deny" }
+  },
+  "unclassified": { "mode": "deny" }
+}
