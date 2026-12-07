@@ -358,6 +358,37 @@ fn sarif_rejects_real_violation_in_temp_copy() {
 }
 
 #[test]
+fn diff_smoke_reports_weakening_and_accepts_ok() {
+    // Lane C (R3) smoke: `diff` flags a weakening candidate (AA-RS-013)
+    // and accepts the passing pair cleanly.
+    let root = fixture("tamper-deny-deletion");
+    let trusted = root.join("trusted.contract.json");
+    let weakening = root.join("candidate.contract.json");
+    let ok = root.join("candidate-ok.contract.json");
+    let (code, stdout, _) = run(&[
+        "diff",
+        "--trusted",
+        trusted.to_str().unwrap(),
+        "--candidate",
+        weakening.to_str().unwrap(),
+        "--strict",
+    ]);
+    assert_eq!(
+        code, 1,
+        "weakening diff must exit 1 under --strict: {stdout}"
+    );
+    assert!(stdout.contains("AA-RS-013"), "{stdout}");
+    let (code, stdout, _) = run(&[
+        "diff",
+        "--trusted",
+        trusted.to_str().unwrap(),
+        "--candidate",
+        ok.to_str().unwrap(),
+    ]);
+    assert_eq!(code, 0, "passing pair must exit 0: {stdout}");
+}
+
+#[test]
 fn sarif_rejects_real_unsafe_violation_in_temp_copy() {
     // Second RED proof via source edit: inject `unsafe` into the green
     // fixture whose contract denies it. Must exit 1 with AA-RS-006.
@@ -381,7 +412,7 @@ fn sarif_rejects_real_unsafe_violation_in_temp_copy() {
 
 // --- R3 lane B (RED): full rule-registry coverage + graph features. ---
 // These are the failing negative tests for this lane: SARIF descriptors
-// must cover the canonical registry (AA-RS-001-006,008-012) and the
+// must cover the canonical registry (AA-RS-001-006,008-013) and the
 // descriptor set must equal the emitted result-ID set contract (every
 // emitted ruleId has a descriptor); graph human+JSON must expose the
 // Cargo `features` recorded on each edge.
@@ -398,6 +429,7 @@ const R3_EXPECTED_RULE_IDS: &[&str] = &[
     "AA-RS-010",
     "AA-RS-011",
     "AA-RS-012",
+    "AA-RS-013",
 ];
 
 #[test]

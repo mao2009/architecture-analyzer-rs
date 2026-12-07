@@ -428,6 +428,7 @@ pub const KNOWN_RULE_IDS: &[&str] = &[
     "AA-RS-010",
     "AA-RS-011",
     "AA-RS-012",
+    "AA-RS-013",
 ];
 
 /// A per-occurrence exception: suppresses one exact finding. Every field but
@@ -661,7 +662,7 @@ mod lane_d_tests {
 
     #[test]
     fn accepts_known_rule_ids_including_drift_lints() {
-        // Known set: AA-RS-001/002/003/004/005/006/008/009/010/011.
+        // Known set: AA-RS-001/002/003/004/005/006/008/009/010/011/012/013.
         // AA-RS-008 is rejected separately (never suppressible), so it is
         // absent here; every other known ID must load.
         for rule in [
@@ -675,6 +676,7 @@ mod lane_d_tests {
             "AA-RS-010",
             "AA-RS-011",
             "AA-RS-012",
+            "AA-RS-013",
         ] {
             let text = format!(
                 r#"{{

@@ -1,6 +1,7 @@
 //! Static architecture analysis engine for Rust projects.
 
 pub mod cargo_graph;
+pub mod contract_diff;
 pub mod diagnostic;
 pub mod drift;
 pub mod output;

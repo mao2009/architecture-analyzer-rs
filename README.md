@@ -103,6 +103,7 @@ Machine-readable schema: [schemas/architecture-contract.schema.json](schemas/arc
 | AA-RS-010 | Dead policy (unused allow rule) | warning (error under `--strict`) |
 | AA-RS-011 | Module dependency cycle | error |
 | AA-RS-012 | Unused exception (dead exception) | warning (error under `--strict`) |
+| AA-RS-013 | Contract tampering (weakened rules) | warning (error under `--strict`) |
 
 Canonical titles, severities, and descriptions live in
 `crates/architecture-analyzer/src/diagnostic.rs` (`RULE_REGISTRY`); SARIF

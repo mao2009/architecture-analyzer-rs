@@ -73,6 +73,7 @@ cargo architecture check --strict  # 未解決の解析をエラー扱いにす�
 | AA-RS-010 | 死規約（一致しない allow ルール） | warning（`--strict` で error） |
 | AA-RS-011 | module 依存循環 | error |
 | AA-RS-012 | 未使用の例外（死例外） | warning（`--strict` で error） |
+| AA-RS-013 | 契約の改ざん（弱体化した規約） | warning（`--strict` で error） |
 
 正準のタイトル・重大度・説明は
 `crates/architecture-analyzer/src/diagnostic.rs`（`RULE_REGISTRY`）に定義する。

@@ -97,7 +97,7 @@ pub fn sort_diagnostics(diagnostics: &mut [Diagnostic]) {
 
 // --- R3 lane B: canonical rule registry (own region). ---
 //
-// One entry per implemented rule ID: AA-RS-001-006,008-012 (AA-RS-007 is
+// One entry per implemented rule ID: AA-RS-001-006,008-013 (AA-RS-007 is
 // intentionally unassigned). Titles and descriptions mirror the checks in
 // `rules`/`drift`; this table introduces no new detection behavior.
 // `default_severity` is the non-strict severity: rules whose severity
@@ -183,6 +183,12 @@ pub const RULE_REGISTRY: &[RuleInfo] = &[
         default_severity: Severity::Warning,
         description: "An exceptions[] entry matches no current finding (warning; error under --strict).",
     },
+    RuleInfo {
+        id: "AA-RS-013",
+        title: "Contract tampering (weakened rules)",
+        default_severity: Severity::Warning,
+        description: "The candidate contract weakens enforcement versus the trusted baseline (removed deny, widened allow, hollowed layer, added exception, regenerated baseline, disabled strict); error under --strict.",
+    },
 ];
 
 /// Look up canonical metadata for a rule ID.
@@ -207,7 +213,7 @@ mod tests {
     #[test]
     fn rule_registry_ids_are_unique_sorted_and_complete() {
         // R3 lane B: canonical registry must list exactly
-        // AA-RS-001-006,008-012 once each, sorted, with non-empty
+        // AA-RS-001-006,008-013 once each, sorted, with non-empty
         // title/description (AA-RS-007 stays unassigned).
         let ids: Vec<&str> = RULE_REGISTRY.iter().map(|rule| rule.id).collect();
         let mut sorted = ids.clone();
@@ -229,6 +235,7 @@ mod tests {
                 "AA-RS-010",
                 "AA-RS-011",
                 "AA-RS-012",
+                "AA-RS-013",
             ]
         );
         for rule in RULE_REGISTRY {

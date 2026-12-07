@@ -1,0 +1,16 @@
+{
+  "version": 1,
+  "entries": [
+    {
+      "rule_id": "AA-RS-001",
+      "package": "fx_app"
+    },
+    {
+      "rule_id": "AA-RS-002",
+      "package": "fx_app",
+      "module": "fx_app",
+      "file": "crates/fx_app/src/lib.rs",
+      "line": 7
+    }
+  ]
+}
