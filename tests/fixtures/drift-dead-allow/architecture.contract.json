@@ -1,0 +1,16 @@
+{
+  "schema_version": 1,
+  "layers": [
+    { "name": "core", "crates": ["fx_core"] },
+    { "name": "util", "crates": ["fx_util"] },
+    { "name": "app", "crates": ["fx_app"] }
+  ],
+  "rules": {
+    "allow": [
+      { "from": "app", "to": "core" },
+      { "from": "app", "to": "util", "reason": "Stale permission: nothing uses fx_util anymore." }
+    ],
+    "unsafe_policy": { "mode": "deny" }
+  },
+  "unclassified": { "mode": "deny" }
+}

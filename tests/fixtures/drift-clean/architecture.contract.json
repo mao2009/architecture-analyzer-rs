@@ -1,0 +1,12 @@
+{
+  "schema_version": 1,
+  "layers": [
+    { "name": "core", "crates": ["fx_core"] },
+    { "name": "app", "crates": ["fx_app"] }
+  ],
+  "rules": {
+    "allow": [{ "from": "app", "to": "core" }],
+    "unsafe_policy": { "mode": "deny" }
+  },
+  "unclassified": { "mode": "deny" }
+}

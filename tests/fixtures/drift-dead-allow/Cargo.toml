@@ -1,0 +1,3 @@
+[workspace]
+members = ["crates/fx_core", "crates/fx_util", "crates/fx_app"]
+resolver = "2"
