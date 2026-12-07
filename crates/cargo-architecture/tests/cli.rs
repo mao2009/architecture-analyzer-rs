@@ -508,7 +508,8 @@ fn r3_graph_outputs_include_features() {
     assert!(!edges.is_empty());
     for edge in edges {
         assert!(
-            edge.get("features").is_some_and(|features| features.is_array()),
+            edge.get("features")
+                .is_some_and(|features| features.is_array()),
             "graph JSON edges must include `features`: {edge:?}"
         );
     }
