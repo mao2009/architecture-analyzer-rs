@@ -64,6 +64,19 @@ enum Commands {
         #[arg(long, value_enum, default_value = "human")]
         format: Format,
     },
+    /// Diff a candidate contract against a trusted baseline (tamper-evidence, AA-RS-013).
+    Diff {
+        /// Trusted (protected) contract file.
+        #[arg(long)]
+        trusted: PathBuf,
+        /// Candidate contract file under review.
+        #[arg(long)]
+        candidate: PathBuf,
+        #[arg(long, value_enum, default_value = "human")]
+        format: Format,
+        #[arg(long, default_value_t = false)]
+        strict: bool,
+    },
 }
 
 fn main() -> ExitCode {
@@ -93,6 +106,12 @@ fn run(cli: Cli) -> Result<ExitCode, String> {
         Commands::Check { format, strict } => cmd_check(&cli, format, strict),
         Commands::Explain { format } => cmd_explain(&cli, format),
         Commands::Graph { format } => cmd_graph(&cli, format),
+        Commands::Diff {
+            trusted,
+            candidate,
+            format,
+            strict,
+        } => cmd_diff(&trusted, &candidate, format, strict),
     }
 }
 
@@ -259,10 +278,10 @@ fn emit(format: Format, diagnostics: &[architecture_analyzer::diagnostic::Diagno
     }
 }
 
-/// Short, stable rule metadata for SARIF `ruleDescriptors`.
-///
-/// Descriptions mirror the implemented checks in `architecture_analyzer::rules`;
-/// no new detection behavior is implied by this table.
+/// SARIF `ruleDescriptors`, generated from the canonical registry in
+/// `architecture_analyzer::diagnostic::RULE_REGISTRY` (R3 lane B) so
+/// descriptors can never drift from the engine. Titles/descriptions mirror
+/// the implemented checks; no new detection behavior is implied.
 ///
 /// Built with explicit `Map` inserts (no `json!` macro) so the CLI's own
 /// sources stay free of macro-expansion gaps the analyzer reports as
@@ -278,52 +297,26 @@ fn sarif_text_object(text: &str) -> serde_json::Value {
 }
 
 fn sarif_rule_descriptors() -> Vec<serde_json::Value> {
-    const RULES: &[(&str, &str, &str)] = &[
-        (
-            rules::RULE_CRATE_DEP,
-            "Disallowed crate dependency",
-            "A crate depends on another crate across a layer boundary that the contract does not allow.",
-        ),
-        (
-            rules::RULE_MODULE_DEP,
-            "Disallowed module dependency",
-            "A module imports another module across a layer boundary that the contract does not allow.",
-        ),
-        (
-            rules::RULE_BANNED_API,
-            "Banned API usage",
-            "Source code references an API path listed under contract rules/banned_apis.",
-        ),
-        (
-            rules::RULE_UNCLASSIFIED,
-            "Unclassified crate or module",
-            "A crate or module matches no declared layer (see contract unclassified/mode).",
-        ),
-        (
-            rules::RULE_EXTERNAL_CRATE,
-            "Disallowed external crate",
-            "A crate depends on a third-party crate forbidden by the contract external-crate lists.",
-        ),
-        (
-            rules::RULE_UNSAFE,
-            "Unsafe usage restricted by policy",
-            "An unsafe block, function, or impl is restricted by contract rules/unsafe_policy.",
-        ),
-        (
-            rules::RULE_UNRESOLVED,
-            "Unresolved (incomplete) analysis",
-            "Analysis of a file or item is incomplete; absence of findings there proves nothing (fail-closed).",
-        ),
-    ];
-    RULES
+    architecture_analyzer::diagnostic::RULE_REGISTRY
         .iter()
-        .map(|(id, name, description)| {
+        .map(|rule_info| {
             let mut rule = serde_json::Map::new();
-            rule.insert("id".to_string(), sarif_string(id));
-            rule.insert("name".to_string(), sarif_string(name));
+            rule.insert("id".to_string(), sarif_string(rule_info.id));
+            rule.insert("name".to_string(), sarif_string(rule_info.title));
             rule.insert(
                 "shortDescription".to_string(),
-                sarif_text_object(description),
+                sarif_text_object(rule_info.description),
+            );
+            let level = match rule_info.default_severity {
+                Severity::Error => "error",
+                Severity::Warning => "warning",
+                Severity::Note => "note",
+            };
+            let mut config = serde_json::Map::new();
+            config.insert("level".to_string(), sarif_string(level));
+            rule.insert(
+                "defaultConfiguration".to_string(),
+                serde_json::Value::Object(config),
             );
             rule.insert(
                 "helpUri".to_string(),
@@ -539,12 +532,20 @@ fn cmd_graph(cli: &Cli, format: Format) -> Result<ExitCode, String> {
     match format {
         Format::Human => {
             for edge in &graph.edges {
+                // R3 lane B: surface the Cargo `features` recorded on each
+                // edge so human and JSON graph outputs carry the same data.
+                let features = if edge.features.is_empty() {
+                    "-".to_string()
+                } else {
+                    edge.features.join(",")
+                };
                 println!(
-                    "{} -> {} ({:?}{})",
+                    "{} -> {} ({:?}{}, features=[{}])",
                     edge.from_crate,
                     edge.to_package,
                     edge.kind,
                     if edge.optional { ", optional" } else { "" },
+                    features,
                 );
             }
         }
@@ -560,6 +561,7 @@ fn cmd_graph(cli: &Cli, format: Format) -> Result<ExitCode, String> {
                         "kind": format!("{:?}", edge.kind).to_lowercase(),
                         "optional": edge.optional,
                         "target_specific": edge.target_specific,
+                        "features": edge.features,
                     })
                 })
                 .collect();
@@ -570,4 +572,27 @@ fn cmd_graph(cli: &Cli, format: Format) -> Result<ExitCode, String> {
         }
     }
     Ok(ExitCode::SUCCESS)
+}
+
+/// Lane C (R3): trusted-vs-candidate contract diff (AA-RS-013).
+///
+/// Minimal hook: loads both files fail-closed and emits tamper diagnostics.
+/// Exit 0 = no weakening, 1 = weakening found, 2 = unresolvable inputs.
+fn cmd_diff(
+    trusted: &Path,
+    candidate: &Path,
+    format: Format,
+    strict: bool,
+) -> Result<ExitCode, String> {
+    let diagnostics =
+        architecture_analyzer::contract_diff::diff_contract_files(trusted, candidate, strict)?;
+    emit(format, &diagnostics);
+    if diagnostics
+        .iter()
+        .any(|diagnostic| diagnostic.severity == Severity::Error)
+    {
+        Ok(ExitCode::from(1))
+    } else {
+        Ok(ExitCode::SUCCESS)
+    }
 }

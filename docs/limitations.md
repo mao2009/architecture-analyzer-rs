@@ -59,3 +59,63 @@ Like its C# counterpart, this tool does not claim reflection/`dynamic` coverage
 (Rust equivalent: dynamic dispatch boundaries above), does not analyze excluded
 generated code, and treats unclassified code per explicit policy rather than by
 silent default.
+
+## R3/d precision guarantee scope (revised)
+
+R3/d (issue #19) extends the fail-closed inventory without changing any
+established semantic; every item below is a new `UnresolvedUsage` marker
+(AA-RS-008, `UNRESOLVED`), never a silent pass and never a new finding type:
+
+- **Re-export chains**: multi-hop `pub use` chains (verified through four
+  hops plus an alias hop in `tests/fixtures/precision-chain`) resolve to
+  their origin and keep the written path alongside it; banned-API rules see
+  through every hop, so indirection is not a ban bypass. Ambiguous targets
+  and cycles stay `UNRESOLVED` (`ambiguous-reexport`, `reexport-cycle`).
+- **`pub use` glob opacity (`glob-reexport`)**: a name used as `M::Name`
+  where `M` contains any `pub use ...::*` (internal or external) may
+  invisibly originate from that glob, so the use stays `UNRESOLVED` unless
+  a direct re-export edge covers the exact name. The same holds for an
+  internal glob-use of a module that itself re-exports.
+- **Alias shadowing (`shadowed-alias`)**: call-site paths rewritten through
+  a `use ... as ...` alias are still rewritten (fail-closed for bans), but
+  when the same module also binds that name with `let`, a parameter, or a
+  closure parameter, a marker records that the call may resolve to the
+  binding instead. The check is module-granular (bindings are not tracked
+  per function body, so a binding in one function flags alias uses in
+  sibling functions) and applies to call paths only: type paths resolve
+  through the type namespace, which value bindings cannot shadow, and
+  `use`-statement evidence lives at module scope where no value binding
+  exists.
+- **Undeclared externals (`undeclared-external`)**: a `use` whose head
+  crate is neither the current crate, `crate`/`self`/`super`,
+  `std`/`core`/`alloc`, nor a dependency key from the crate manifest
+  (all `[*-dependencies]` tables including table-form headers like
+  `[dependencies.my-dep]`, `[target.'cfg(..)'.dependencies.foo]`, and
+  `[workspace.dependencies.bar]`, `-` normalized to `_` as Cargo does,
+  plus `[workspace.dependencies]` through the nearest `[workspace]`
+  ancestor for `foo.workspace = true` inheritance) is unresolvable and
+  flagged; the manifest scan is best-effort line-based and an unreadable
+  manifest fails closed (empty declared set, so every external `use` gets
+  a marker, never silence).
+- **Generated code (`build-script`, `include-macro`, `macro-expansion`)**:
+  a present `build.rs`, any `include!` invocation, macro definitions, and
+  non-benign macro invocations are inventoried as gaps. Macro bodies are
+  never expanded, so an `unsafe` item hidden inside `macro_rules!` stays
+  invisible to the unsafe rule and the gap marker is what keeps the file
+  non-clean.
+- **Missing module files (`missing-module-file`)**: a declared non-inline
+  `mod` with no discovered file (and no `#[path]` layout override, which
+  keeps its own `path-attribute` marker) means cfg-gated file selection
+  or a broken layout; the body was not analyzed.
+
+What R3/d still does **not** do (unchanged): full scope-aware name
+resolution (shadowing stays approximate, never blocking), proc-macro
+expansion, trait-method dispatch, `cfg`/feature-unified resolution, and
+conditional-dependency activation beyond the source-side markers above.
+Cycle accuracy (`AA-RS-011` member sets, no bystanders) and output
+determinism (byte-identical across runs and checkouts) are pinned by
+`tests/precision.rs`, the only test file that checks cycles.
+
+Guarantee restated: anything the engine cannot see is reported
+(`AA-RS-008`) instead of being treated as clean, and `--strict` turns
+every gap above into an error (exit code 2).

@@ -1,0 +1,9 @@
+{
+  "schema_version": 1,
+  "layers": [{ "name": "lib", "crates": ["fx_hidden"] }],
+  "rules": {
+    "allow": [],
+    "unsafe_policy": { "mode": "deny" }
+  },
+  "unclassified": { "mode": "deny" }
+}

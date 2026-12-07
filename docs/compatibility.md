@@ -104,3 +104,80 @@ silently: nothing under `crates/*/src` or any manifest was touched.
 - Path-dependency `version` requirements for `cargo publish` (analyzer, CLI).
 - Era-pinning dependencies (or raising MSRV explicitly) for a true 1.70 CI
   job; the `jsonschema` dev-dependency tree is the largest blocker.
+
+## MSRV decision (lane R3/a): 1.70 -> 1.89 (explicit, measured)
+
+`rust-version` was raised `1.70` -> `1.89` in the workspace root
+(`Cargo.toml` `[workspace.package]`; inherited by all three crates).
+First-party sources remain 1.70-clean (no post-1.70 language or `std` API
+use, per the R2 inspection); the raise is entirely dependency-driven and
+is recorded here instead of done silently.
+
+### Prod vs dev survey (shipped lockfile, `cargo metadata` declared `rust_version` maxima)
+
+| Closure | Floor | Driven by |
+|---|---|---|
+| prod (`cargo check`/`cargo build`: normal+build edges from all three crates) | **1.85** | `clap 4.6.10` family (`clap`/`clap_builder`/`clap_derive`/`clap_lex`); next `cargo-platform 0.1.9` (1.78), `thiserror 2.0.21` (1.77) |
+| dev-only (via `jsonschema 0.33` dev-dep of `architecture-contract`, used only by `crates/architecture-contract/tests/schema.rs`) | **1.89.0** | `uuid 1.29.3` (via `uuid-simd`); next `icu_* 2.4.0` (1.88), `idna_adapter 1.2.2` (1.86), `tokio`/`getrandom`/`hyper-util` (1.85) |
+
+`uuid`, `icu_*`, `reqwest`, `tokio` enter the graph **only** through the
+`jsonschema` dev-dependency (verified with `cargo tree -i`).
+
+### jsonschema replace / pin / raise comparison (measured in `/tmp` scratch copies)
+
+| Option | Prod floor | Dev floor | Verdict |
+|---|---|---|---|
+| status quo (`jsonschema 0.33`) | 1.85 | 1.89.0 (`uuid`) | baseline |
+| pin `jsonschema =0.28.0` (fresh resolve) | 1.85 | 1.89.0 (`uuid`/`icu` persist) | **rejected**: manifest churn with zero MSRV gain |
+| pin `jsonschema =0.18.0` (fresh resolve) | 1.85 | 1.89.0 (`uuid`/`icu`/`time` persist) | **rejected**: same, plus a stale validation dependency |
+| replace `jsonschema` (drop dev-dep, hand-rolled schema check) | 1.85 | -> 1.85 | **not available to this lane**: requires editing `crates/architecture-contract/tests/schema.rs`, which is outside owned files (read-only). Recommended for a follow-up lane if MSRV 1.85 is ever wanted. |
+| **raise MSRV to 1.89 (chosen)** | covered | covered | explicit raise with reasons recorded here |
+
+### Real-toolchain verification
+
+- `cargo +1.85 check --workspace --locked` (scratch copy with
+  `rust-version = "1.85"`): **passes** — prod floor 1.85 confirmed real,
+  not just declared.
+- `cargo +1.85 test --workspace --locked --no-run` (same scratch):
+  **fails closed** — `rustc 1.85.1 is not supported by ...
+  icu_collections@2.4.0 requires rustc 1.88 ...` (and `uuid` 1.89).
+  This is why 1.85 was not chosen: the task requires build **+ test**
+  under the chosen MSRV.
+- `cargo +1.89 check --workspace --locked`: **passes**.
+- `cargo +1.89 test --workspace --locked`: **passes** — 98 passed / 0 failed
+  across all suites (18+21+6+13+7+13+4+16).
+- `cargo +1.70 check --workspace --locked` (pre-change baseline): **fails**
+  (`js-sys` `dep:`-syntax feature via the old dev tree; cargo 1.70 cannot
+  resolve the shipped lockfile). Kept as the RED record.
+- Latest stable (`rustc 1.100.1`): full gates pass — see lane report
+  (`fmt --check`, `clippy --workspace --all-targets --all-features`,
+  `test --workspace --all-features`, `build --workspace --release`,
+  dogfood self-check exits 2 as pre-existing/expected).
+
+### Packaging / publish order (same lane)
+
+- Path dependencies now carry `version = "0.1.0"` requirements
+  (`architecture-contract` in analyzer, `architecture-analyzer` in CLI),
+  and all three crates inherit `repository` from the workspace. RED was
+  `cargo publish --dry-run` failing for analyzer and CLI
+  ("dependency does not specify a version"); GREEN is `cargo package`
+  (with verify build of the packaged bytes) passing for all three
+  crates in one invocation, plus `cargo publish --dry-run` passing for
+  `architecture-contract` (full verify+build, 6 files).
+- Analyzer/CLI single-package `--dry-run` now gets past manifest
+  verification and stops only at the registry lookup of its unpublished
+  predecessor (`no matching package named architecture-contract ...
+  location searched: crates.io index`). Required publish order:
+  1. `architecture-contract` 2. `architecture-analyzer`
+  3. `cargo-architecture`. Nothing has been published (prohibited).
+
+### Cargo.lock handling (old-resolver compat)
+
+- `Cargo.lock` stays at `version = 3` (readable by old cargos; v4 would
+  require cargo >= 1.78 to parse). The manifest edits in this lane
+  (version reqs on path deps, `repository`, `rust-version`) change no
+  resolved versions, so the lockfile is untouched by `cargo` here.
+- Workspace `resolver = "2"` is unchanged (needs cargo >= 1.51 only).
+  Note: no cargo older than the declared MSRV can be expected to build
+  this workspace; the lockfile note above is about *parseability*, not
+  buildability under old toolchains.

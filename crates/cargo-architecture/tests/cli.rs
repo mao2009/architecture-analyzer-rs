@@ -358,6 +358,37 @@ fn sarif_rejects_real_violation_in_temp_copy() {
 }
 
 #[test]
+fn diff_smoke_reports_weakening_and_accepts_ok() {
+    // Lane C (R3) smoke: `diff` flags a weakening candidate (AA-RS-013)
+    // and accepts the passing pair cleanly.
+    let root = fixture("tamper-deny-deletion");
+    let trusted = root.join("trusted.contract.json");
+    let weakening = root.join("candidate.contract.json");
+    let ok = root.join("candidate-ok.contract.json");
+    let (code, stdout, _) = run(&[
+        "diff",
+        "--trusted",
+        trusted.to_str().unwrap(),
+        "--candidate",
+        weakening.to_str().unwrap(),
+        "--strict",
+    ]);
+    assert_eq!(
+        code, 1,
+        "weakening diff must exit 1 under --strict: {stdout}"
+    );
+    assert!(stdout.contains("AA-RS-013"), "{stdout}");
+    let (code, stdout, _) = run(&[
+        "diff",
+        "--trusted",
+        trusted.to_str().unwrap(),
+        "--candidate",
+        ok.to_str().unwrap(),
+    ]);
+    assert_eq!(code, 0, "passing pair must exit 0: {stdout}");
+}
+
+#[test]
 fn sarif_rejects_real_unsafe_violation_in_temp_copy() {
     // Second RED proof via source edit: inject `unsafe` into the green
     // fixture whose contract denies it. Must exit 1 with AA-RS-006.
@@ -377,4 +408,153 @@ fn sarif_rejects_real_unsafe_violation_in_temp_copy() {
         "expected AA-RS-006: {results:?}"
     );
     std::fs::remove_dir_all(&dir).ok();
+}
+
+// --- R3 lane B (RED): full rule-registry coverage + graph features. ---
+// These are the failing negative tests for this lane: SARIF descriptors
+// must cover the canonical registry (AA-RS-001-006,008-013) and the
+// descriptor set must equal the emitted result-ID set contract (every
+// emitted ruleId has a descriptor); graph human+JSON must expose the
+// Cargo `features` recorded on each edge.
+
+const R3_EXPECTED_RULE_IDS: &[&str] = &[
+    "AA-RS-001",
+    "AA-RS-002",
+    "AA-RS-003",
+    "AA-RS-004",
+    "AA-RS-005",
+    "AA-RS-006",
+    "AA-RS-008",
+    "AA-RS-009",
+    "AA-RS-010",
+    "AA-RS-011",
+    "AA-RS-012",
+    "AA-RS-013",
+];
+
+#[test]
+fn r3_sarif_descriptors_cover_full_registry() {
+    let (code, stdout, _) = check("banned-crate-dep", &["--format", "sarif"]);
+    assert_eq!(code, 1, "{stdout}");
+    let value: serde_json::Value = serde_json::from_str(&stdout).unwrap();
+    let rules = value["runs"][0]["tool"]["driver"]["rules"]
+        .as_array()
+        .expect("ruleDescriptors");
+    let ids: Vec<&str> = rules
+        .iter()
+        .filter_map(|rule| rule["id"].as_str())
+        .collect();
+    for want in R3_EXPECTED_RULE_IDS {
+        assert!(
+            ids.contains(want),
+            "SARIF descriptors must contain {want}: {ids:?}"
+        );
+    }
+    assert_eq!(
+        ids.len(),
+        R3_EXPECTED_RULE_IDS.len(),
+        "descriptor set must equal the canonical registry (no extras): {ids:?}"
+    );
+    // Every descriptor carries the stable SARIF fields.
+    for rule in rules {
+        assert!(rule["name"].is_string(), "{rule:?}");
+        assert!(rule["shortDescription"]["text"].is_string(), "{rule:?}");
+        assert!(rule["helpUri"].is_string(), "{rule:?}");
+    }
+}
+
+#[test]
+fn r3_sarif_descriptor_set_matches_emitted_ids() {
+    // Descriptor-set == emitted-ID-set contract: every ruleId in results
+    // must have a matching descriptor (fail-closed: no orphan findings).
+    let (code, stdout, _) = check("banned-crate-dep", &["--format", "sarif"]);
+    assert_eq!(code, 1, "{stdout}");
+    let value: serde_json::Value = serde_json::from_str(&stdout).unwrap();
+    let rules = value["runs"][0]["tool"]["driver"]["rules"]
+        .as_array()
+        .expect("ruleDescriptors");
+    let results = value["runs"][0]["results"]
+        .as_array()
+        .expect("results array");
+    let descriptor_ids: std::collections::BTreeSet<&str> = rules
+        .iter()
+        .filter_map(|rule| rule["id"].as_str())
+        .collect();
+    for result in results {
+        let id = result["ruleId"].as_str().expect("ruleId string");
+        assert!(
+            descriptor_ids.contains(id),
+            "emitted {id} has no SARIF descriptor: {result:?}"
+        );
+    }
+}
+
+#[test]
+fn r3_identical_finding_across_three_formats() {
+    // Same genuine violation must surface with the same rule ID in all
+    // three `check` formats; exit codes are unchanged (1 = violations).
+    let (human_code, human_out, _) = check("banned-crate-dep", &["--format", "human"]);
+    let (json_code, json_out, _) = check("banned-crate-dep", &["--format", "json"]);
+    let (sarif_code, sarif_out, _) = check("banned-crate-dep", &["--format", "sarif"]);
+    assert_eq!(human_code, 1, "{human_out}");
+    assert_eq!(json_code, 1, "{json_out}");
+    assert_eq!(sarif_code, 1, "{sarif_out}");
+    assert!(human_out.contains("AA-RS-001"), "{human_out}");
+    let json: serde_json::Value = serde_json::from_str(&json_out).unwrap();
+    assert!(
+        json.as_array()
+            .unwrap()
+            .iter()
+            .any(|item| item["rule_id"] == "AA-RS-001"),
+        "{json_out}"
+    );
+    let sarif: serde_json::Value = serde_json::from_str(&sarif_out).unwrap();
+    let results = sarif["runs"][0]["results"].as_array().unwrap();
+    assert!(
+        results.iter().any(|result| result["ruleId"] == "AA-RS-001"),
+        "{sarif_out}"
+    );
+}
+
+#[test]
+fn r3_graph_outputs_include_features() {
+    let root = fixture("clean");
+    let manifest = root.join("Cargo.toml").to_str().unwrap().to_string();
+    let contract = root
+        .join("architecture.contract.json")
+        .to_str()
+        .unwrap()
+        .to_string();
+    let (code, stdout, _) = run(&[
+        "graph",
+        "--manifest-path",
+        &manifest,
+        "--contract",
+        &contract,
+        "--format",
+        "json",
+    ]);
+    assert_eq!(code, 0, "{stdout}");
+    let value: serde_json::Value = serde_json::from_str(&stdout).unwrap();
+    let edges = value.as_array().expect("edges array");
+    assert!(!edges.is_empty());
+    for edge in edges {
+        assert!(
+            edge.get("features")
+                .is_some_and(|features| features.is_array()),
+            "graph JSON edges must include `features`: {edge:?}"
+        );
+    }
+    let (code, stdout, _) = run(&[
+        "graph",
+        "--manifest-path",
+        &manifest,
+        "--contract",
+        &contract,
+    ]);
+    assert_eq!(code, 0, "{stdout}");
+    assert!(
+        stdout.contains("features"),
+        "graph human output must include features: {stdout}"
+    );
 }

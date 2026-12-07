@@ -9,6 +9,15 @@
 //! ambiguous or cyclic re-exports, glob-import targets (external globs stay
 //! `UNRESOLVED`), trait methods, macro expansion / proc macros, `include!`,
 //! build.rs-generated code, `cfg` / feature-gated branches.
+//!
+//! Fail-closed gap inventory (R3/d): uses that may resolve through a glob
+//! re-export (`glob-reexport`), call sites through an alias shadowed by a
+//! same-named local binding (`shadowed-alias`, module-granular
+//! approximation), uses of undeclared external crates
+//! (`undeclared-external`, best-effort manifest scan), declared modules
+//! with no file on disk (`missing-module-file`), and `build.rs` presence
+//! (`build-script`). Written paths are preserved; only precision drops to
+//! `UNRESOLVED` and a marker is added.
 
 use std::path::{Path, PathBuf};
 use syn::spanned::Spanned;
@@ -58,6 +67,12 @@ pub struct ApiUsage {
     pub file: PathBuf,
     pub line: u32,
     pub column: u32,
+    /// True for call expressions (`foo::bar(...)`), false for type paths
+    /// and `use`-statement evidence. Only call paths live in the value
+    /// namespace, so only they can be shadowed by a local value binding
+    /// (a `let` or parameter with the alias name); type paths resolve
+    /// through the type namespace and are immune to value shadowing.
+    pub is_call: bool,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -102,6 +117,26 @@ pub struct SourceAnalysis {
     /// `pub use` re-exports: `exporting_module::exported_name` -> target path.
     /// Glob re-exports are not recorded here (targets unenumerable).
     pub reexports: Vec<Reexport>,
+    /// `pub use <prefix>::*` glob re-export sources per module
+    /// (`module` -> normalized `prefix`). A name used as `module::Name`
+    /// may invisibly come through one of these globs, so such uses stay
+    /// UNRESOLVED (`glob-reexport`) unless a direct re-export edge covers
+    /// the exact name.
+    pub glob_reexports: std::collections::BTreeSet<(String, String)>,
+    /// Internal `use <module>::*` glob-use edges: `(using_module, target)`.
+    /// Pulling a whole module invisibly also pulls its re-exports, so a
+    /// glob-use of a module that itself re-exports is a gap as well.
+    pub glob_uses: Vec<GlobUse>,
+    /// `#[path]` / `#[cfg_attr(.., path = ..)]` module declarations per
+    /// declared child path. Layout-override declarations already carry a
+    /// `path-attribute` marker, so they are exempt from the
+    /// `missing-module-file` check.
+    pub path_attr_mods: std::collections::BTreeSet<String>,
+    /// Module-granular value bindings (`let` idents, `fn` params, closure
+    /// params): `(defining module, name)`. Approximate: bindings are not
+    /// tracked per function body, so a binding in one function flags alias
+    /// uses in sibling functions of the same module (fail-closed).
+    pub local_bindings: std::collections::BTreeSet<(String, String)>,
 }
 
 /// A single `use original as alias` binding with its defining module.
@@ -118,6 +153,15 @@ pub struct Reexport {
     pub exporting_module: String,
     pub exported_name: String,
     pub target: String,
+}
+
+/// A single internal `use <target>::*` glob-use edge with its location.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GlobUse {
+    pub from_module: String,
+    pub target: String,
+    pub file: PathBuf,
+    pub line: u32,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -243,6 +287,34 @@ pub fn analyze_crate_sources(
     // stay UNRESOLVED (fail-closed); external-glob dependencies are never
     // resolved to CONFIRMED here.
     resolve_reexports(&mut analysis);
+
+    // Names used as `module::Name` may invisibly come through a glob
+    // re-export of that module; glob-uses of a re-exporting module
+    // invisibly pull re-exported names in. Both stay UNRESOLVED
+    // (`glob-reexport`) unless a direct re-export edge covers the name.
+    check_glob_reexports(&mut analysis);
+
+    // A `use` of an external crate that the manifest never declares can
+    // neither build nor be resolved: flag it instead of treating the
+    // written path as a clean dependency.
+    check_undeclared_externals(&mut analysis, crate_name, crate_dir);
+
+    // A declared non-inline module with no discovered file (and no
+    // `#[path]` layout override, which is flagged separately) selects a
+    // file that is not on disk: cfg-gated selection or a broken layout.
+    check_missing_module_files(&mut analysis);
+
+    // `build.rs` generates code at compile time (`OUT_DIR`); its output is
+    // never scanned, so its presence is an analysis gap by construction.
+    if crate_dir.join("build.rs").is_file() {
+        analysis.unresolved.push(UnresolvedUsage {
+            file: crate_dir.join("build.rs"),
+            line: 0,
+            reason: "build-script".to_string(),
+            detail: "build.rs generates code at compile time; generated items are not analyzed (fail-closed in strict mode)"
+                .to_string(),
+        });
+    }
 
     // Dedupe modules discovered both via `mod` declarations and file scan.
     {
@@ -599,6 +671,9 @@ impl<'a> Visit<'_> for FileVisitor<'a> {
                 reason: "path-attribute".to_string(),
                 detail: format!("module '{child}' uses #[path]; file layout is non-standard"),
             });
+            // Layout-override declarations are already flagged above, so
+            // the `missing-module-file` check exempts them.
+            self.analysis.path_attr_mods.insert(child.clone());
         }
         if node.content.is_some() {
             self.analysis.modules.push(DiscoveredModule {
@@ -616,11 +691,15 @@ impl<'a> Visit<'_> for FileVisitor<'a> {
             }
             self.mod_stack.pop();
         } else {
-            self.analysis.modules.push(DiscoveredModule {
-                path: child,
-                file: self.file.clone(),
-                is_inline: false,
-            });
+            // A non-inline declaration without a discovered file is NOT
+            // recorded here: `analysis.modules` must contain only
+            // file-backed (or inline) modules so that
+            // `check_missing_module_files` can tell a declared-but-absent
+            // module apart from one the file scan actually found.
+            // Recording the declaration itself would make the missing-file
+            // check vacuously pass (every declaration would "discover"
+            // its own target). The `ModDeclaration` dependency edge above
+            // still records the declaration for the check to inspect.
         }
     }
 
@@ -761,6 +840,7 @@ impl<'a> Visit<'_> for FileVisitor<'a> {
                 file: self.file.clone(),
                 line,
                 column: 0,
+                is_call: false,
             });
         }
         if is_glob && !internal_glob {
@@ -770,6 +850,32 @@ impl<'a> Visit<'_> for FileVisitor<'a> {
                 reason: "glob-import".to_string(),
                 detail: "use of `*` glob import; exact targets are unresolved".to_string(),
             });
+        }
+        // Glob edges are inventoried for the `glob-reexport` post-pass: a
+        // `pub use` glob (internal or external) hides re-export origins,
+        // while an internal glob-use of a re-exporting module invisibly
+        // pulls those names in. (The post-pass runs after all files are
+        // visited; order-independent.) External plain-`use` globs are
+        // already UNRESOLVED with their own marker, so only internal ones
+        // join `glob_uses`.
+        if is_glob && is_pub {
+            for prefix in &glob_prefixes {
+                let normalized = normalize_use_path(&current, prefix);
+                self.analysis
+                    .glob_reexports
+                    .insert((current.clone(), normalized));
+            }
+        }
+        if is_glob && !is_pub && internal_glob {
+            for prefix in &glob_prefixes {
+                let normalized = normalize_use_path(&current, prefix);
+                self.analysis.glob_uses.push(GlobUse {
+                    from_module: current.clone(),
+                    target: normalized,
+                    file: self.file.clone(),
+                    line,
+                });
+            }
         }
         // `use` trees are fully handled above; do not recurse into them as
         // expression paths.
@@ -786,6 +892,7 @@ impl<'a> Visit<'_> for FileVisitor<'a> {
                 file: self.file.clone(),
                 line,
                 column,
+                is_call: true,
             });
         }
         syn::visit::visit_expr_call(self, node);
@@ -801,6 +908,7 @@ impl<'a> Visit<'_> for FileVisitor<'a> {
             file: self.file.clone(),
             line,
             column,
+            is_call: false,
         });
         syn::visit::visit_type_path(self, node);
     }
@@ -836,7 +944,44 @@ impl<'a> Visit<'_> for FileVisitor<'a> {
                 kind: UnsafeKind::Function,
             });
         }
+        // Function parameters live in the value namespace: a parameter with
+        // the same name as an import alias shadows the alias at call sites
+        // (module-granular approximation, see `local_bindings`).
+        let scope = self.current_module();
+        let mut bindings = Vec::new();
+        for input in &node.sig.inputs {
+            if let syn::FnArg::Typed(typed) = input {
+                collect_pat_idents(&typed.pat, &mut bindings);
+            }
+        }
+        for name in bindings {
+            self.analysis.local_bindings.insert((scope.clone(), name));
+        }
         syn::visit::visit_item_fn(self, node);
+    }
+
+    fn visit_local(&mut self, node: &syn::Local) {
+        // `let` bindings live in the value namespace (same approximation).
+        let scope = self.current_module();
+        let mut bindings = Vec::new();
+        collect_pat_idents(&node.pat, &mut bindings);
+        for name in bindings {
+            self.analysis.local_bindings.insert((scope.clone(), name));
+        }
+        syn::visit::visit_local(self, node);
+    }
+
+    fn visit_expr_closure(&mut self, node: &syn::ExprClosure) {
+        // Closure parameters are value bindings too (same approximation).
+        let scope = self.current_module();
+        let mut bindings = Vec::new();
+        for input in &node.inputs {
+            collect_pat_idents(input, &mut bindings);
+        }
+        for name in bindings {
+            self.analysis.local_bindings.insert((scope.clone(), name));
+        }
+        syn::visit::visit_expr_closure(self, node);
     }
 
     fn visit_item_impl(&mut self, node: &syn::ItemImpl) {
@@ -1130,18 +1275,58 @@ fn apply_scoped_aliases(analysis: &mut SourceAnalysis) {
         |scope: &str,
          path: &mut String,
          resolved: &std::collections::BTreeMap<(String, String), String>| {
-            let first = path.split("::").next().unwrap_or(path.as_str());
+            let first: String = path.split("::").next().unwrap_or(path.as_str()).to_string();
             // Exact or prefix match on the first segment only.
-            if let Some(original) = resolved.get(&(scope.to_string(), first.to_string())) {
+            if let Some(original) = resolved.get(&(scope.to_string(), first.clone())) {
                 if path.as_str() == first {
                     *path = original.clone();
+                    return Some(first);
                 } else if let Some(rest) = path.strip_prefix(&format!("{first}::")) {
+                    let rest = rest.to_string();
                     *path = format!("{original}::{rest}");
+                    return Some(first);
                 }
             }
+            None
         };
+    // Call-site uses rewritten through an alias while the same module
+    // holds a same-named value binding may resolve to the binding instead
+    // (Rust value-namespace shadowing, which this engine does not model
+    // per scope): kept rewritten (fail-closed for bans) AND flagged.
+    let mut shadow_marks: std::collections::BTreeSet<(PathBuf, u32, String)> =
+        std::collections::BTreeSet::new();
     for usage in &mut analysis.api_usages {
-        rewrite_scoped(&usage.from_module.clone(), &mut usage.path, &resolved);
+        let scope = usage.from_module.clone();
+        if let Some(alias) = rewrite_scoped(&scope, &mut usage.path, &resolved) {
+            // Type paths resolve through the type namespace, which value
+            // bindings (`let`, parameters) cannot shadow; `use`-statement
+            // evidence (column 0) lives at module scope where no value
+            // binding exists. Only call sites can truly be shadowed.
+            if usage.is_call
+                && usage.column != 0
+                && analysis
+                    .local_bindings
+                    .contains(&(scope.clone(), alias.clone()))
+            {
+                shadow_marks.insert((usage.file.clone(), usage.line, alias));
+            }
+        }
+    }
+    for (file, line, alias) in shadow_marks {
+        let scope = analysis
+            .api_usages
+            .iter()
+            .find(|usage| usage.file == file && usage.line == line)
+            .map(|usage| usage.from_module.clone())
+            .unwrap_or_default();
+        analysis.unresolved.push(UnresolvedUsage {
+            file,
+            line,
+            reason: "shadowed-alias".to_string(),
+            detail: format!(
+                "alias '{alias}' in module '{scope}' shares its name with a local value binding; call sites may resolve to the binding (approximate, fail-closed in strict mode)"
+            ),
+        });
     }
     for dep in &mut analysis.module_dependencies {
         // Glob-derived UNRESOLVED edges keep their written prefix; alias
@@ -1373,22 +1558,387 @@ fn longest_reexport_prefix<'a>(
     let mut best: Option<(&String, String)> = None;
     for key in map.keys() {
         if path == key.as_str() {
-            if best
-                .as_ref()
-                .map_or(true, |(prev, _)| key.len() > prev.len())
-            {
+            if best.as_ref().is_none_or(|(prev, _)| key.len() > prev.len()) {
                 best = Some((key, String::new()));
             }
         } else if let Some(suffix) = path.strip_prefix(&format!("{key}::")) {
-            if best
-                .as_ref()
-                .map_or(true, |(prev, _)| key.len() > prev.len())
-            {
+            if best.as_ref().is_none_or(|(prev, _)| key.len() > prev.len()) {
                 best = Some((key, suffix.to_string()));
             }
         }
     }
     best
+}
+
+/// Flag uses that may invisibly resolve through a glob re-export.
+///
+/// A `pub use <prefix>::*` in module `M` makes every `M::Name` use
+/// potentially originate from `<prefix>` (unenumerable without name
+/// resolution): the use-site dependency is downgraded to UNRESOLVED with a
+/// `glob-reexport` marker unless a direct re-export edge covers the exact
+/// name. Likewise, an internal glob-use of a module that itself re-exports
+/// (glob or external direct) invisibly pulls those names in. Written paths
+/// are preserved; only precision drops and markers are added.
+fn check_glob_reexports(analysis: &mut SourceAnalysis) {
+    if analysis.glob_reexports.is_empty() {
+        return;
+    }
+    // Modules with at least one glob re-export (owned: the dep loop below
+    // borrows `analysis` mutably, so no borrowed views may survive it).
+    let mut glob_mods: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+    for (module, _) in &analysis.glob_reexports {
+        glob_mods.insert(module.clone());
+    }
+    // Modules with a direct re-export from an external crate
+    // (`pub use std::...`): glob-using them pulls external names in.
+    let mut external_reexport_mods: std::collections::BTreeSet<String> =
+        std::collections::BTreeSet::new();
+    for edge in &analysis.reexports {
+        let module_crate = edge.exporting_module.split("::").next().unwrap_or("");
+        let target_head = edge.target.split("::").next().unwrap_or("");
+        if target_head != module_crate {
+            external_reexport_mods.insert(edge.exporting_module.clone());
+        }
+    }
+    // Exact direct re-export coverage: (module, first segment after it).
+    let mut direct_names: std::collections::BTreeSet<(String, String)> =
+        std::collections::BTreeSet::new();
+    for edge in &analysis.reexports {
+        direct_names.insert((edge.exporting_module.clone(), edge.exported_name.clone()));
+    }
+    // A path is exposed when some proper `::`-prefix module of it glob-
+    // re-exports without a direct edge covering the first segment after
+    // that module. Non-glob prefixes are irrelevant.
+    let exposed = |path: &str,
+                   glob_mods: &std::collections::BTreeSet<String>,
+                   direct_names: &std::collections::BTreeSet<(String, String)>| {
+        let mut rest = path;
+        while let Some(pos) = rest.rfind("::") {
+            let module = &path[..pos];
+            if glob_mods.contains(module) {
+                let first = path[pos + 2..].split("::").next().unwrap_or("");
+                if !direct_names.contains(&(module.to_string(), first.to_string())) {
+                    return true;
+                }
+            }
+            rest = &path[..pos];
+        }
+        false
+    };
+    // (file, line) witnesses for one marker each (deduplicated).
+    let mut marks: std::collections::BTreeSet<(PathBuf, u32)> = std::collections::BTreeSet::new();
+    // G1: `M::Name...` dependency edges exposed through a glob re-export.
+    for dep in &mut analysis.module_dependencies {
+        if dep.precision == Precision::Unresolved
+            || matches!(dep.kind, ModuleDepKind::ModDeclaration)
+        {
+            continue;
+        }
+        if exposed(&dep.to_module.clone(), &glob_mods, &direct_names) {
+            dep.precision = Precision::Unresolved;
+            marks.insert((dep.file.clone(), dep.line));
+        }
+    }
+    // G1 for call/type paths: compare on the `crate::`-normalized form
+    // (call paths are recorded raw, never normalized).
+    for usage in &analysis.api_usages {
+        let normalized = normalize_use_path(&usage.from_module, &usage.path);
+        if exposed(&normalized, &glob_mods, &direct_names) {
+            marks.insert((usage.file.clone(), usage.line));
+        }
+    }
+    // G2: internal glob-uses of a module that itself re-exports.
+    let mut g2_marks: Vec<(PathBuf, u32)> = Vec::new();
+    for glob_use in &analysis.glob_uses {
+        if glob_mods.contains(&glob_use.target) || external_reexport_mods.contains(&glob_use.target)
+        {
+            g2_marks.push((glob_use.file.clone(), glob_use.line));
+        }
+    }
+    for dep in &mut analysis.module_dependencies {
+        if dep.precision != Precision::Unresolved
+            && g2_marks
+                .iter()
+                .any(|(file, line)| *file == dep.file && *line == dep.line)
+        {
+            dep.precision = Precision::Unresolved;
+        }
+    }
+    for mark in g2_marks {
+        marks.insert(mark);
+    }
+    for (file, line) in marks {
+        analysis.unresolved.push(UnresolvedUsage {
+            file,
+            line,
+            reason: "glob-reexport".to_string(),
+            detail: "use may resolve through a glob re-export; exact origin is unenumerable (fail-closed in strict mode)"
+                .to_string(),
+        });
+    }
+}
+
+/// Flag `use` edges whose head crate is neither the current crate, a
+/// well-known root (`crate`/`self`/`super`/`std`/`core`/`alloc`), nor a
+/// dependency declared in the crate manifest. Such imports can neither
+/// build nor be resolved; the written path alone must not read as clean.
+///
+/// The manifest is parsed best-effort (line-based section scan over all
+/// `[*-dependencies]` tables, extern name = table key or table-form header
+/// name): when the manifest is unreadable the declared set is empty, so
+/// every external `use` is flagged fail-closed (markers, never silence).
+fn check_undeclared_externals(analysis: &mut SourceAnalysis, crate_name: &str, crate_dir: &Path) {
+    let declared = declared_extern_names(crate_dir);
+    let mut marks: std::collections::BTreeSet<(PathBuf, u32, String)> =
+        std::collections::BTreeSet::new();
+    for dep in &analysis.module_dependencies {
+        if dep.precision == Precision::Unresolved
+            || matches!(dep.kind, ModuleDepKind::ModDeclaration)
+        {
+            continue;
+        }
+        let head = dep.to_module.split("::").next().unwrap_or("");
+        if head == crate_name
+            || matches!(head, "crate" | "self" | "super" | "std" | "core" | "alloc")
+            || declared.contains(head)
+        {
+            continue;
+        }
+        marks.insert((dep.file.clone(), dep.line, head.to_string()));
+    }
+    for (file, line, head) in marks {
+        analysis.unresolved.push(UnresolvedUsage {
+            file,
+            line,
+            reason: "undeclared-external".to_string(),
+            detail: format!(
+                "use of external crate '{head}' which the manifest never declares; target is unresolvable (fail-closed in strict mode)"
+            ),
+        });
+    }
+}
+
+/// Crate name declared by a table-form dependency section header, if any.
+///
+/// `section` is the lowercased `[...]` header without brackets
+/// (`dependencies.my-dep`, `target.'cfg(unix)'.dependencies.foo`,
+/// `workspace.dependencies.bar`). The last dotted component is the
+/// dependency's extern name — Cargo's table-form spelling of the same key
+/// an inline `[dependencies]` table would carry — unless it is a section
+/// keyword (`dependencies`, `dev-dependencies`, `build-dependencies`,
+/// `workspace`, `target`, `cfg(..)`), which names no crate. Anything that
+/// cannot be a crate name (parentheses, spaces, operators from `cfg(..)`
+/// expressions) is rejected the same way. `-` normalizes to `_` exactly
+/// as Cargo does for extern names.
+fn header_dep_name(section: &str) -> Option<String> {
+    let last = section.split('.').map(str::trim).next_back().unwrap_or("");
+    let name = last.trim().trim_matches('"').trim_matches('\'').trim();
+    if name.is_empty() {
+        return None;
+    }
+    let lower = name.to_lowercase();
+    if matches!(
+        lower.as_str(),
+        "dependencies" | "dev-dependencies" | "build-dependencies" | "workspace" | "target"
+    ) {
+        return None;
+    }
+    if lower == "cfg" || lower.starts_with("cfg(") || lower.starts_with("cfg ") {
+        return None;
+    }
+    if !name
+        .chars()
+        .all(|c| c.is_alphanumeric() || c == '-' || c == '_')
+    {
+        return None;
+    }
+    Some(name.replace('-', "_"))
+}
+
+/// Best-effort extern names from the crate manifest: keys of every
+/// `[*-dependencies]` table (`[dependencies]`, `[dev-dependencies]`,
+/// `[target.*.dependencies]`, `[dependencies.name]`), where the key is the
+/// name source code imports (renames via `package =` keep their key, and
+/// `-` normalizes to `_` exactly as Cargo does for extern names).
+/// Table-form headers (`[dependencies.name]`,
+/// `[target.'cfg(..)'.dependencies.name]`, `[workspace.dependencies.name]`)
+/// declare the trailing component directly. Workspace-inherited dependencies
+/// (`foo.workspace = true`) resolve through the nearest ancestor manifest
+/// with a `[workspace]` section (`[workspace.dependencies]`). Manifest
+/// metadata keys (`package`, `version`, `features`, ...) are never extern
+/// names. Returns an empty set when the manifest is unreadable, which
+/// fail-closed flags every external `use` (see `check_undeclared_externals`).
+fn declared_extern_names(crate_dir: &Path) -> std::collections::BTreeSet<String> {
+    const META_KEYS: &[&str] = &[
+        "package",
+        "version",
+        "features",
+        "optional",
+        "default-features",
+        "default_features",
+        "workspace",
+        "path",
+        "git",
+        "branch",
+        "tag",
+        "rev",
+        "registry",
+        "index",
+    ];
+    fn collect(text: &str, workspace_only: bool, names: &mut std::collections::BTreeSet<String>) {
+        let mut in_deps = false;
+        for raw_line in text.lines() {
+            let line = raw_line.trim();
+            if line.starts_with('[') && line.ends_with(']') {
+                let section = line
+                    .trim_matches(|c| c == '[' || c == ']')
+                    .trim()
+                    .to_lowercase();
+                let parts: Vec<&str> = section.split('.').map(str::trim).collect();
+                in_deps = if workspace_only {
+                    // Only `[workspace.dependencies]` (or its table form).
+                    parts.first() == Some(&"workspace")
+                        && parts.get(1).is_some_and(|second| {
+                            matches!(
+                                *second,
+                                "dependencies" | "dev-dependencies" | "build-dependencies"
+                            )
+                        })
+                } else {
+                    parts.iter().any(|part| {
+                        matches!(
+                            *part,
+                            "dependencies" | "dev-dependencies" | "build-dependencies"
+                        )
+                    })
+                };
+                // Table-form headers declare the dependency in the header
+                // itself: `[dependencies.my-dep]` (with `version` inside),
+                // `[target.'cfg(..)'.dependencies.foo]`, and
+                // `[workspace.dependencies.bar]` carry no `name = ...` key
+                // line, so without this the dep name is never inserted and
+                // a real `use` of it misfires as `undeclared-external`.
+                // The last dotted component is the crate name unless it is
+                // a section keyword (`dependencies`, `workspace`, `target`,
+                // `cfg(..)`, ...), which carries no crate.
+                if in_deps {
+                    if let Some(name) = header_dep_name(&section) {
+                        names.insert(name);
+                    }
+                }
+                continue;
+            }
+            if !in_deps {
+                continue;
+            }
+            let line = match line.split_once('#') {
+                Some((code, _)) => code.trim(),
+                None => line,
+            };
+            let Some((key, _)) = line.split_once('=') else {
+                continue;
+            };
+            let key = key.trim().trim_matches('"').trim_matches('\'').trim();
+            if key.is_empty() || META_KEYS.contains(&key.to_lowercase().as_str()) {
+                continue;
+            }
+            names.insert(key.replace('-', "_"));
+        }
+    }
+    let mut names = std::collections::BTreeSet::new();
+    if let Ok(text) = std::fs::read_to_string(crate_dir.join("Cargo.toml")) {
+        collect(&text, false, &mut names);
+        // Workspace inheritance: the nearest ancestor manifest carrying a
+        // `[workspace]` section declares `[workspace.dependencies]`.
+        let mut ancestor = crate_dir.parent();
+        while let Some(dir) = ancestor {
+            if let Ok(ws_text) = std::fs::read_to_string(dir.join("Cargo.toml")) {
+                if ws_text
+                    .lines()
+                    .any(|line| line.trim().to_lowercase().starts_with("[workspace"))
+                {
+                    collect(&ws_text, true, &mut names);
+                    break;
+                }
+            }
+            ancestor = dir.parent();
+        }
+    }
+    names
+}
+
+/// Flag declared non-inline modules with no discovered file (and no
+/// `#[path]` layout override, flagged separately as `path-attribute`).
+/// A missing file means cfg-gated file selection or a broken layout:
+/// either way the module body was not analyzed.
+fn check_missing_module_files(analysis: &mut SourceAnalysis) {
+    let discovered: std::collections::BTreeSet<&str> = analysis
+        .modules
+        .iter()
+        .map(|module| module.path.as_str())
+        .collect();
+    let mut marks: std::collections::BTreeSet<(PathBuf, u32, String)> =
+        std::collections::BTreeSet::new();
+    for dep in &analysis.module_dependencies {
+        if !matches!(dep.kind, ModuleDepKind::ModDeclaration) {
+            continue;
+        }
+        if discovered.contains(dep.to_module.as_str())
+            || analysis.path_attr_mods.contains(&dep.to_module)
+        {
+            continue;
+        }
+        marks.insert((dep.file.clone(), dep.line, dep.to_module.clone()));
+    }
+    for (file, line, module) in marks {
+        analysis.unresolved.push(UnresolvedUsage {
+            file,
+            line,
+            reason: "missing-module-file".to_string(),
+            detail: format!(
+                "module '{module}' is declared but no matching source file was found; its body was not analyzed (fail-closed in strict mode)"
+            ),
+        });
+    }
+}
+
+/// Collect value-namespace idents bound by a pattern (`let`, parameters):
+/// plain idents and every ident inside tuple/struct/slice patterns.
+/// `ref`/`mut` bindings count (they still shadow); `_` never binds.
+fn collect_pat_idents(pat: &syn::Pat, out: &mut Vec<String>) {
+    match pat {
+        syn::Pat::Ident(ident) => {
+            out.push(ident.ident.to_string());
+        }
+        syn::Pat::Tuple(tuple) => {
+            for elem in &tuple.elems {
+                collect_pat_idents(elem, out);
+            }
+        }
+        syn::Pat::TupleStruct(tuple) => {
+            for elem in &tuple.elems {
+                collect_pat_idents(elem, out);
+            }
+        }
+        syn::Pat::Struct(struct_pat) => {
+            for field in &struct_pat.fields {
+                collect_pat_idents(&field.pat, out);
+            }
+        }
+        syn::Pat::Slice(slice) => {
+            for elem in &slice.elems {
+                collect_pat_idents(elem, out);
+            }
+        }
+        syn::Pat::Reference(reference) => collect_pat_idents(&reference.pat, out),
+        syn::Pat::Or(or) => {
+            for case in &or.cases {
+                collect_pat_idents(case, out);
+            }
+        }
+        syn::Pat::Wild(_) | syn::Pat::Lit(_) | syn::Pat::Range(_) | syn::Pat::Path(_) => {}
+        _ => {}
+    }
 }
 
 fn path_to_string(path: &syn::Path) -> String {
@@ -1685,6 +2235,218 @@ mod tests {
                 .iter()
                 .any(|item| item.reason == "cfg-gated"),
             "{analysis:?}"
+        );
+    }
+
+    /// Build a crate dir with the given manifest text and source files, run
+    /// the real analysis, and return it. Unique per call so parallel tests
+    /// never share a directory.
+    fn analyze_crate_files(
+        crate_name: &str,
+        manifest: Option<&str>,
+        files: &[(&str, &str)],
+    ) -> SourceAnalysis {
+        static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1000);
+        let id = COUNTER.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let dir = std::env::temp_dir().join(format!("aa-rs-files-{id}-{}", std::process::id()));
+        let crate_dir = dir.join(crate_name);
+        std::fs::create_dir_all(crate_dir.join("src")).unwrap();
+        if let Some(manifest) = manifest {
+            std::fs::write(crate_dir.join("Cargo.toml"), manifest).unwrap();
+        }
+        for (name, code) in files {
+            std::fs::write(crate_dir.join("src").join(name), code).unwrap();
+        }
+        let analysis = analyze_crate_sources(crate_name, &crate_dir).unwrap();
+        std::fs::remove_dir_all(&dir).ok();
+        analysis
+    }
+
+    // F1 (MERGE_BLOCKER): a declared non-inline `mod` with no discovered
+    // file must be a non-clean failure (`missing-module-file` marker), never
+    // silent. The sibling positive pins the fix the other way: a declared
+    // `mod` WITH its file stays silent (no false positive from the
+    // declaration-vs-discovery split).
+    #[test]
+    fn missing_module_file_is_flagged_never_silent() {
+        let analysis = analyze_crate_files("demo", None, &[("lib.rs", "mod foo;\n")]);
+        assert!(
+            analysis
+                .unresolved
+                .iter()
+                .any(|item| item.reason == "missing-module-file"
+                    && item.detail.contains("demo::foo")),
+            "{analysis:?}"
+        );
+    }
+
+    #[test]
+    fn present_module_file_stays_silent() {
+        let analysis = analyze_crate_files(
+            "demo",
+            None,
+            &[("lib.rs", "mod foo;\n"), ("foo.rs", "pub fn f() {}\n")],
+        );
+        assert!(
+            !analysis
+                .unresolved
+                .iter()
+                .any(|item| item.reason == "missing-module-file"),
+            "{analysis:?}"
+        );
+    }
+
+    // F2 (MERGE_BLOCKER): table-form dependency headers declare the dep in
+    // the header itself. Every form below must land in the declared set
+    // (no false `undeclared-external`), while bare section keywords must
+    // never become crate names. Inline `key = value` rows keep working.
+    #[test]
+    fn table_form_headers_declare_extern_names() {
+        static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let id = COUNTER.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let dir = std::env::temp_dir().join(format!("aa-rs-manifest-{id}-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        // Inline-table coverage (pre-existing behavior, must keep working).
+        std::fs::write(
+            dir.join("Cargo.toml"),
+            "[package]\nname = \"demo\"\nversion = \"0.1.0\"\n\n\
+             [dependencies]\ninline_dep = \"1\"\n",
+        )
+        .unwrap();
+        let names = declared_extern_names(&dir);
+        assert!(names.contains("inline_dep"), "{names:?}");
+        // `[dependencies.my-dep]` with `version` inside: the header names
+        // the crate (`-` normalizes to `_` as Cargo does).
+        std::fs::write(
+            dir.join("Cargo.toml"),
+            "[package]\nname = \"demo\"\nversion = \"0.1.0\"\n\n\
+             [dependencies.my-dep]\nversion = \"1\"\n",
+        )
+        .unwrap();
+        let names = declared_extern_names(&dir);
+        assert!(names.contains("my_dep"), "{names:?}");
+        assert!(!names.contains("version"), "{names:?}");
+        // `[target.'cfg(..)'.dependencies.foo]`: the trailing component is
+        // the crate; `cfg(..)` and `target` are keywords, never crates.
+        std::fs::write(
+            dir.join("Cargo.toml"),
+            "[package]\nname = \"demo\"\nversion = \"0.1.0\"\n\n\
+             [target.'cfg(unix)'.dependencies.tdep]\nversion = \"1\"\n",
+        )
+        .unwrap();
+        let names = declared_extern_names(&dir);
+        assert!(names.contains("tdep"), "{names:?}");
+        assert!(!names.contains("target"), "{names:?}");
+        // Bare dependency tables declare nothing by themselves.
+        std::fs::write(
+            dir.join("Cargo.toml"),
+            "[package]\nname = \"demo\"\nversion = \"0.1.0\"\n\n\
+             [target.cfg(unix).dependencies]\n[tdep2]\n",
+        )
+        .unwrap();
+        let names = declared_extern_names(&dir);
+        assert!(!names.contains("dependencies"), "{names:?}");
+        assert!(!names.contains("target"), "{names:?}");
+        assert!(!names.contains("cfg(unix)"), "{names:?}");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn workspace_table_form_declares_extern_name() {
+        static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let id = COUNTER.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let dir = std::env::temp_dir().join(format!("aa-rs-workspace-{id}-{}", std::process::id()));
+        let member = dir.join("member");
+        std::fs::create_dir_all(&member).unwrap();
+        // `[workspace.dependencies.wdep]` table form in the workspace root.
+        std::fs::write(
+            dir.join("Cargo.toml"),
+            "[workspace]\nmembers = [\"member\"]\n\n\
+             [workspace.dependencies]\nwdep_inline = \"1\"\n\n\
+             [workspace.dependencies.wdep_table]\nversion = \"1\"\n",
+        )
+        .unwrap();
+        std::fs::write(
+            member.join("Cargo.toml"),
+            "[package]\nname = \"member\"\nversion = \"0.1.0\"\n",
+        )
+        .unwrap();
+        let names = declared_extern_names(&member);
+        assert!(names.contains("wdep_inline"), "{names:?}");
+        assert!(names.contains("wdep_table"), "{names:?}");
+        assert!(!names.contains("workspace"), "{names:?}");
+        assert!(!names.contains("dependencies"), "{names:?}");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn table_form_dep_use_is_not_undeclared_external() {
+        let manifest = "[package]\nname = \"demo\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n\
+            [dependencies.my-dep]\nversion = \"1\"\n\n\
+            [target.'cfg(unix)'.dependencies.tdep]\nversion = \"1\"\n";
+        let analysis = analyze_crate_files(
+            "demo",
+            Some(manifest),
+            &[(
+                "lib.rs",
+                "use my_dep::thing;\nuse tdep::other;\nuse phantom_dep::gadget;\n",
+            )],
+        );
+        // Table-form deps are declared: no false positive ...
+        assert!(
+            !analysis
+                .unresolved
+                .iter()
+                .any(|item| item.reason == "undeclared-external"
+                    && (item.detail.contains("my_dep") || item.detail.contains("'tdep'"))),
+            "{analysis:?}"
+        );
+        // ... while a genuinely undeclared crate still fails closed.
+        assert!(
+            analysis
+                .unresolved
+                .iter()
+                .any(|item| item.reason == "undeclared-external"
+                    && item.detail.contains("phantom_dep")),
+            "{analysis:?}"
+        );
+    }
+
+    // F3 (MERGE_BLOCKER): an unreadable manifest is fail-closed. The
+    // declared set is empty, so every external `use` gets an
+    // `undeclared-external` marker (never silence). A directory in place of
+    // the manifest deterministically exercises the same `read_to_string`
+    // failure branch as a permission-denied file, on every user (including
+    // root, for whom `chmod 000` stays readable) and platform.
+    #[test]
+    fn unreadable_manifest_is_fail_closed_not_silent() {
+        static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let id = COUNTER.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let dir =
+            std::env::temp_dir().join(format!("aa-rs-unreadable-{id}-{}", std::process::id()));
+        let crate_dir = dir.join("demo");
+        std::fs::create_dir_all(crate_dir.join("src")).unwrap();
+        // Unreadable manifest: a directory fails `read_to_string` exactly
+        // like a permission-denied file.
+        std::fs::create_dir(crate_dir.join("Cargo.toml")).unwrap();
+        std::fs::write(
+            crate_dir.join("src").join("lib.rs"),
+            "use phantom_dep::gadget;\n",
+        )
+        .unwrap();
+        assert!(
+            std::fs::read_to_string(crate_dir.join("Cargo.toml")).is_err(),
+            "precondition: the manifest stand-in must not be readable as a file"
+        );
+        let analysis = analyze_crate_sources("demo", &crate_dir).unwrap();
+        std::fs::remove_dir_all(&dir).ok();
+        assert!(
+            analysis
+                .unresolved
+                .iter()
+                .any(|item| item.reason == "undeclared-external"
+                    && item.detail.contains("phantom_dep")),
+            "unreadable manifest must flag externals, never stay silent: {analysis:?}"
         );
     }
 }
