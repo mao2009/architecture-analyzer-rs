@@ -412,7 +412,7 @@ fn sarif_rejects_real_unsafe_violation_in_temp_copy() {
 
 // --- R3 lane B (RED): full rule-registry coverage + graph features. ---
 // These are the failing negative tests for this lane: SARIF descriptors
-// must cover the canonical registry (AA-RS-001-006,008-012) and the
+// must cover the canonical registry (AA-RS-001-006,008-013) and the
 // descriptor set must equal the emitted result-ID set contract (every
 // emitted ruleId has a descriptor); graph human+JSON must expose the
 // Cargo `features` recorded on each edge.
@@ -429,6 +429,7 @@ const R3_EXPECTED_RULE_IDS: &[&str] = &[
     "AA-RS-010",
     "AA-RS-011",
     "AA-RS-012",
+    "AA-RS-013",
 ];
 
 #[test]
