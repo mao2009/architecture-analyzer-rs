@@ -1,0 +1,16 @@
+[package]
+name = "fx_consumer"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+fx_renamed = { package = "fx_lib", path = "../fx_lib" }
+
+[dev-dependencies]
+fx_dev = { path = "../fx_dev" }
+
+[build-dependencies]
+fx_build = { path = "../fx_build" }
+
+[target.'cfg(unix)'.dependencies]
+fx_target = { path = "../fx_target" }

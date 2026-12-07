@@ -1,0 +1,9 @@
+[workspace]
+members = [
+    "crates/fx_lib",
+    "crates/fx_dev",
+    "crates/fx_build",
+    "crates/fx_target",
+    "crates/fx_consumer",
+]
+resolver = "2"

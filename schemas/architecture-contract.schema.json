@@ -1,0 +1,128 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/mao2009/architecture-analyzer-rs/schemas/architecture-contract.schema.json",
+  "title": "Architecture contract",
+  "description": "Single Source of Truth for Rust workspace architecture rules. Unknown properties are rejected by implementations (fail-closed).",
+  "type": "object",
+  "required": ["schema_version", "layers"],
+  "additionalProperties": false,
+  "properties": {
+    "schema_version": {
+      "description": "Contract schema version. R1 supports 1.",
+      "type": "integer",
+      "const": 1
+    },
+    "layers": {
+      "type": "array",
+      "minItems": 1,
+      "items": {
+        "type": "object",
+        "required": ["name"],
+        "additionalProperties": false,
+        "properties": {
+          "name": { "type": "string", "minLength": 1, "pattern": "^(?!\\s*$).+$" },
+          "crates": {
+            "description": "Glob patterns matched against crate names (`-` and `_` are equivalent).",
+            "type": "array",
+            "items": { "type": "string" },
+            "default": []
+          },
+          "modules": {
+            "description": "Glob patterns matched against `crate::module::path` strings.",
+            "type": "array",
+            "items": { "type": "string" },
+            "default": []
+          },
+          "description": { "type": "string" }
+        }
+      }
+    },
+    "rules": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "allow": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/dependencyRule" },
+          "default": []
+        },
+        "deny": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/dependencyRule" },
+          "default": []
+        },
+        "banned_apis": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": ["path"],
+            "additionalProperties": false,
+            "properties": {
+              "path": {
+                "description": "Banned `::` path. Matches the path itself and anything below it.",
+                "type": "string",
+                "minLength": 1
+              },
+              "layers": {
+                "description": "Layer names this ban applies to. Empty means all layers.",
+                "type": "array",
+                "items": { "type": "string" },
+                "default": []
+              },
+              "reason": { "type": "string" }
+            }
+          },
+          "default": []
+        },
+        "denied_external_crates": {
+          "type": "array",
+          "items": { "type": "string" },
+          "default": []
+        },
+        "allowed_external_crates": {
+          "description": "If present, only listed external crates may be used.",
+          "type": ["array", "null"],
+          "items": { "type": "string" }
+        },
+        "unsafe_policy": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "mode": {
+              "type": "string",
+              "enum": ["deny", "warn", "allow"],
+              "default": "warn"
+            }
+          },
+          "default": {}
+        }
+      },
+      "default": {}
+    },
+    "unclassified": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "mode": {
+          "description": "How to treat crates/modules matching no layer.",
+          "type": "string",
+          "enum": ["deny", "warn", "allow"],
+          "default": "warn"
+        }
+      },
+      "default": {}
+    }
+  },
+  "$defs": {
+    "dependencyRule": {
+      "type": "object",
+      "required": ["from", "to"],
+      "additionalProperties": false,
+      "properties": {
+        "from": { "type": "string", "minLength": 1 },
+        "to": { "type": "string", "minLength": 1 },
+        "reason": { "type": "string" }
+      }
+    }
+  }
+}

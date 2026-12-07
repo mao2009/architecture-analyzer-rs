@@ -1,0 +1,7 @@
+[package]
+name = "fx_mid"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+fx_inner = { path = "../fx_inner" }

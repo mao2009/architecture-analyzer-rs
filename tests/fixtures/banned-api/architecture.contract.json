@@ -1,0 +1,16 @@
+{
+  "schema_version": 1,
+  "layers": [
+    { "name": "tool", "crates": ["fx_tool"] },
+    { "name": "plain", "crates": ["fx_plain"] }
+  ],
+  "rules": {
+    "allow": [],
+    "banned_apis": [
+      { "path": "std::env::set_var", "layers": ["tool"], "reason": "No global env mutation in tools." },
+      { "path": "std::process::Command", "reason": "No subprocess spawning in tools." }
+    ],
+    "unsafe_policy": { "mode": "deny" }
+  },
+  "unclassified": { "mode": "deny" }
+}
