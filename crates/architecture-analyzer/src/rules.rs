@@ -45,6 +45,12 @@ pub fn check(input: &AnalysisInput<'_>) -> Vec<Diagnostic> {
     check_external_crates(input, &mut diagnostics);
     check_unsafe(input, &mut diagnostics);
     check_unresolved(input, &mut diagnostics);
+    // Contract-effectiveness (Lane A): dead policy and contradictions.
+    diagnostics.extend(crate::drift::check_drift(&crate::drift::DriftInput {
+        contract: input.contract,
+        graph: input.graph,
+        strict: input.strict,
+    }));
     sort_diagnostics(&mut diagnostics);
     diagnostics
 }
