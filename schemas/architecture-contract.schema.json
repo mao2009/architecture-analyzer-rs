@@ -111,9 +111,28 @@
         }
       },
       "default": {}
+    },
+    "exceptions": {
+      "description": "Per-occurrence exceptions with required justification. Exact rule + location match only; analysis gaps (AA-RS-008) are never suppressed.",
+      "type": "array",
+      "items": { "$ref": "#/$defs/exception" },
+      "default": []
     }
   },
   "$defs": {
+    "exception": {
+      "type": "object",
+      "required": ["rule_id", "reason"],
+      "additionalProperties": false,
+      "properties": {
+        "rule_id": { "description": "Rule ID suppressed when every given location field matches exactly.", "type": "string", "minLength": 1 },
+        "package": { "type": "string", "minLength": 1 },
+        "module": { "type": "string", "minLength": 1 },
+        "file": { "description": "Workspace-relative path, exactly as reported in diagnostics.", "type": "string", "minLength": 1 },
+        "line": { "type": "integer", "minimum": 0 },
+        "reason": { "description": "Required justification (reviewed in PRs).", "type": "string", "minLength": 1 }
+      }
+    },
     "dependencyRule": {
       "type": "object",
       "required": ["from", "to"],
