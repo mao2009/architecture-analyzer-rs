@@ -223,3 +223,158 @@ fn init_refuses_outside_manifest_dir_without_force() {
     assert!(!outside.exists());
     std::fs::remove_dir_all(&dir).ok();
 }
+
+// --- Lane E (SARIF): validity + real violation-rejection e2e in temp copies. ---
+
+fn copy_dir_recursive(src: &Path, dst: &Path) {
+    std::fs::create_dir_all(dst).unwrap();
+    for entry in std::fs::read_dir(src).unwrap() {
+        let entry = entry.unwrap();
+        let to = dst.join(entry.file_name());
+        if entry.file_type().unwrap().is_dir() {
+            copy_dir_recursive(&entry.path(), &to);
+        } else {
+            std::fs::copy(entry.path(), to).unwrap();
+        }
+    }
+}
+
+fn temp_copy_of_fixture(name: &str, tag: &str) -> PathBuf {
+    let dir = std::env::temp_dir().join(format!(
+        "aa-rs-{tag}-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    if dir.exists() {
+        std::fs::remove_dir_all(&dir).ok();
+    }
+    copy_dir_recursive(&fixture(name), &dir);
+    dir
+}
+
+fn check_at(root: &Path, extra: &[&str]) -> (i32, String, String) {
+    let manifest = root.join("Cargo.toml");
+    let contract = root.join("architecture.contract.json");
+    let manifest_s = manifest.to_str().unwrap().to_string();
+    let contract_s = contract.to_str().unwrap().to_string();
+    let mut args = vec![
+        "check",
+        "--manifest-path",
+        manifest_s.as_str(),
+        "--contract",
+        contract_s.as_str(),
+    ];
+    args.extend_from_slice(extra);
+    run(&args)
+}
+
+#[test]
+fn sarif_output_is_valid_with_rule_descriptors() {
+    let (code, stdout, _) = check("banned-crate-dep", &["--format", "sarif"]);
+    assert_eq!(code, 1, "{stdout}");
+    let value: serde_json::Value =
+        serde_json::from_str(&stdout).expect("stdout is valid JSON (SARIF)");
+    assert_eq!(value["version"], "2.1.0", "SARIF version must be 2.1.0");
+    let runs = value["runs"].as_array().expect("runs array");
+    assert_eq!(runs.len(), 1);
+    let driver = &runs[0]["tool"]["driver"];
+    assert_eq!(driver["name"], "cargo-architecture");
+    let rules = driver["rules"].as_array().expect("ruleDescriptors");
+    assert!(!rules.is_empty(), "ruleDescriptors must not be empty");
+    for want in ["AA-RS-001", "AA-RS-002", "AA-RS-003", "AA-RS-004"] {
+        assert!(
+            rules.iter().any(|rule| rule["id"] == want),
+            "ruleDescriptors must contain {want}: {rules:?}"
+        );
+    }
+    for want in ["AA-RS-005", "AA-RS-006", "AA-RS-008"] {
+        assert!(
+            rules.iter().any(|rule| rule["id"] == want),
+            "ruleDescriptors must contain {want}: {rules:?}"
+        );
+    }
+    let results = runs[0]["results"].as_array().expect("results array");
+    assert!(!results.is_empty(), "violating fixture must yield results");
+    assert!(
+        results.iter().any(|result| result["ruleId"] == "AA-RS-001"),
+        "expected AA-RS-001 result: {results:?}"
+    );
+    for result in results {
+        assert!(result["ruleId"].is_string(), "{result:?}");
+        assert!(result["message"]["text"].is_string(), "{result:?}");
+        let level = result["level"].as_str().unwrap_or("");
+        assert!(
+            ["error", "warning", "note", "none"].contains(&level),
+            "unexpected level {level:?}"
+        );
+    }
+}
+
+#[test]
+fn sarif_clean_fixture_has_no_results_and_exits_zero() {
+    let (code, stdout, _) = check("clean", &["--format", "sarif"]);
+    assert_eq!(code, 0, "{stdout}");
+    let value: serde_json::Value = serde_json::from_str(&stdout).unwrap();
+    assert_eq!(value["version"], "2.1.0");
+    let results = value["runs"][0]["results"]
+        .as_array()
+        .expect("results array");
+    assert!(results.is_empty(), "clean fixture must yield no results");
+}
+
+#[test]
+fn sarif_rejects_real_violation_in_temp_copy() {
+    // RED proof: copy the green `clean` fixture, then introduce a genuine
+    // contract violation (deny the app -> core edge the code relies on).
+    // The checker must refuse it with exit 1 in both human and SARIF forms.
+    let dir = temp_copy_of_fixture("clean", "sarif-e2e");
+    let contract_path = dir.join("architecture.contract.json");
+    let mut contract: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&contract_path).unwrap()).unwrap();
+    contract["rules"]["deny"] = serde_json::json!([
+        { "from": "app", "to": "core", "reason": "E2E probe: app must not depend on core." }
+    ]);
+    std::fs::write(
+        &contract_path,
+        serde_json::to_string_pretty(&contract).unwrap() + "\n",
+    )
+    .unwrap();
+
+    let (code, stdout, _) = check_at(&dir, &["--format", "human"]);
+    assert_eq!(code, 1, "violated temp copy must exit 1: {stdout}");
+    assert!(stdout.contains("AA-RS-001"), "{stdout}");
+
+    let (code, stdout, _) = check_at(&dir, &["--format", "sarif"]);
+    assert_eq!(code, 1, "violated temp copy must exit 1 (sarif): {stdout}");
+    let value: serde_json::Value = serde_json::from_str(&stdout).unwrap();
+    let results = value["runs"][0]["results"]
+        .as_array()
+        .expect("results array");
+    assert!(results.iter().any(|result| result["ruleId"] == "AA-RS-001"));
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
+fn sarif_rejects_real_unsafe_violation_in_temp_copy() {
+    // Second RED proof via source edit: inject `unsafe` into the green
+    // fixture whose contract denies it. Must exit 1 with AA-RS-006.
+    let dir = temp_copy_of_fixture("clean", "sarif-unsafe");
+    let lib_rs = dir.join("crates/fx_app/src/lib.rs");
+    let mut source = std::fs::read_to_string(&lib_rs).unwrap();
+    source.push_str("\n#[allow(dead_code)]\nfn probe_unsafe() -> u32 { unsafe { 1 } }\n");
+    std::fs::write(&lib_rs, source).unwrap();
+    let (code, stdout, _) = check_at(&dir, &["--format", "sarif"]);
+    assert_eq!(code, 1, "unsafe temp copy must exit 1: {stdout}");
+    let value: serde_json::Value = serde_json::from_str(&stdout).unwrap();
+    let results = value["runs"][0]["results"]
+        .as_array()
+        .expect("results array");
+    assert!(
+        results.iter().any(|result| result["ruleId"] == "AA-RS-006"),
+        "expected AA-RS-006: {results:?}"
+    );
+    std::fs::remove_dir_all(&dir).ok();
+}
