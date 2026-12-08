@@ -1,0 +1,14 @@
+[workspace]
+members = [
+    "crates/fx_app",
+    "crates/fx_lib",
+    "crates/fx_dev",
+    "crates/fx_build",
+    "crates/fx_target",
+    "crates/fx_shared",
+    "crates/fx_derive",
+]
+resolver = "2"
+
+[workspace.dependencies]
+fx_shared = { path = "crates/fx_shared", version = "0.1.0" }

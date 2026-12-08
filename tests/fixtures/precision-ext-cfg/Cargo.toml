@@ -1,0 +1,3 @@
+[workspace]
+members = ["crates/fx_cfgext"]
+resolver = "2"
