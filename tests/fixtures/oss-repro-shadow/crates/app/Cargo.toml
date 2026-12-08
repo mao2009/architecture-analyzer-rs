@@ -3,5 +3,8 @@ name = "fx_dup"
 version = "0.1.0"
 edition = "2021"
 
+[features]
+shadow-feat = []
+
 [dependencies]
 fx_dup = { path = "../../vendor/fx_dup", package = "fx_dup_vendor" }
