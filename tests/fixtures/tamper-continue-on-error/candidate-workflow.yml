@@ -1,0 +1,14 @@
+name: architecture
+on:
+  pull_request:
+    branches: [main]
+jobs:
+  architecture:
+    runs-on: ubuntu-latest
+    continue-on-error: true
+    steps:
+      - uses: actions/checkout@v4
+      - name: Check architecture (strict)
+        run: cargo architecture check --strict
+      - name: Diff contract (strict)
+        run: cargo architecture diff --trusted baseline/architecture.contract.json --candidate architecture.contract.json --strict

@@ -1,0 +1,38 @@
+{
+  "schema_version": 1,
+  "layers": [
+    {
+      "name": "app",
+      "crates": [
+        "fx_app"
+      ]
+    },
+    {
+      "name": "core",
+      "crates": [
+        "fx_core"
+      ]
+    }
+  ],
+  "rules": {
+    "allow": [
+      {
+        "from": "app",
+        "to": "core"
+      }
+    ],
+    "deny": [],
+    "banned_apis": [],
+    "denied_external_crates": [],
+    "allowed_external_crates": [
+      "serde"
+    ],
+    "unsafe_policy": {
+      "mode": "deny"
+    }
+  },
+  "unclassified": {
+    "mode": "deny"
+  },
+  "exceptions": []
+}
