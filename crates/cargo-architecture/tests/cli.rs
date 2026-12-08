@@ -622,3 +622,138 @@ fn r3_graph_outputs_include_features() {
         "graph human output must include features: {stdout}"
     );
 }
+
+// --- R4 lane F: install + exit-code pins (append-only). ---
+// These tests pin the documented install path and the exit-code contract
+// arms not covered above. They add no analysis logic and touch no
+// existing test.
+
+#[test]
+fn r4_install_from_path_then_checks_clean_fixture() {
+    // Documents `cargo install --path crates/cargo-architecture`: install
+    // into a temp root (offline; deps already in the cargo cache), then
+    // the installed binary must report its version and pass the clean
+    // fixture with exit 0.
+    let root = std::env::temp_dir().join(format!(
+        "aa-rs-install-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    if root.exists() {
+        std::fs::remove_dir_all(&root).ok();
+    }
+    let workspace = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let status = std::process::Command::new("cargo")
+        .args([
+            "install",
+            "--path",
+            "crates/cargo-architecture",
+            "--root",
+            root.to_str().unwrap(),
+            "--offline",
+        ])
+        .current_dir(&workspace)
+        .status()
+        .expect("cargo install runs");
+    assert!(status.success(), "cargo install --path must succeed");
+    let installed = root.join("bin").join(format!(
+        "cargo-architecture{}",
+        std::env::consts::EXE_SUFFIX
+    ));
+    assert!(installed.is_file(), "installed binary exists");
+    let output = std::process::Command::new(&installed)
+        .arg("--version")
+        .output()
+        .expect("installed binary runs");
+    assert_eq!(output.status.code(), Some(0));
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(stdout.contains("cargo-architecture"), "{stdout}");
+    let clean = fixture("clean");
+    let output = std::process::Command::new(&installed)
+        .args([
+            "check",
+            "--manifest-path",
+            clean.join("Cargo.toml").to_str().unwrap(),
+            "--contract",
+            clean.join("architecture.contract.json").to_str().unwrap(),
+        ])
+        .output()
+        .expect("installed binary checks");
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "installed binary must pass the clean fixture: {}",
+        String::from_utf8_lossy(&output.stdout)
+    );
+    std::fs::remove_dir_all(&root).ok();
+}
+
+#[test]
+fn r4_strict_clean_fixture_still_exits_zero() {
+    // CI's strict job relies on this: the clean fixture has no gaps, so
+    // `--strict` must stay exit 0.
+    let (code, stdout, _) = check("clean", &["--format", "human", "--strict"]);
+    assert_eq!(code, 0, "{stdout}");
+}
+
+#[test]
+fn r4_check_missing_manifest_exits_two() {
+    let (code, _, stderr) = run(&[
+        "check",
+        "--manifest-path",
+        "/nonexistent-aa-rs/Cargo.toml",
+        "--contract",
+        "/nonexistent-aa-rs/architecture.contract.json",
+    ]);
+    assert_eq!(code, 2, "{stderr}");
+    assert!(stderr.contains("manifest not found"), "{stderr}");
+}
+
+#[test]
+fn r4_explain_and_graph_reject_sarif_format() {
+    // `--format sarif` is only supported for `check`; the other
+    // subcommands must refuse it with exit 2.
+    let root = fixture("clean");
+    let manifest = root.join("Cargo.toml").to_str().unwrap().to_string();
+    let contract = root
+        .join("architecture.contract.json")
+        .to_str()
+        .unwrap()
+        .to_string();
+    let (code, _, stderr) = run(&[
+        "explain",
+        "--manifest-path",
+        &manifest,
+        "--contract",
+        &contract,
+        "--format",
+        "sarif",
+    ]);
+    assert_eq!(code, 2, "{stderr}");
+    let (code, _, stderr) = run(&[
+        "graph",
+        "--manifest-path",
+        &manifest,
+        "--contract",
+        &contract,
+        "--format",
+        "sarif",
+    ]);
+    assert_eq!(code, 2, "{stderr}");
+}
+
+#[test]
+fn r4_diff_missing_files_exit_two() {
+    // Unresolvable diff inputs are analysis errors (exit 2), never clean.
+    let (code, _, stderr) = run(&[
+        "diff",
+        "--trusted",
+        "/nonexistent-aa-rs/trusted.json",
+        "--candidate",
+        "/nonexistent-aa-rs/candidate.json",
+    ]);
+    assert_eq!(code, 2, "{stderr}");
+}
