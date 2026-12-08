@@ -16,10 +16,10 @@
 //!   without cfg resolution and must stay fail-closed (`ambiguous-alias`).
 //! - `oss-repro-shadow` (distilled from running against `itoa`, whose
 //!   dev-dependency `criterion` pulls crates.io `itoa`): a non-member package
-//!   with the same lib name shadows the workspace member in the crate graph,
-//!   so the member is silently never analyzed. This is a KNOWN BUG (fail-open);
-//!   the test is `#[ignore]`d until the follow-up issue lands a fix. Run it
-//!   explicitly to reproduce: it FAILS on current `main`.
+//!   with the same lib name used to shadow the workspace member in the
+//!   lib-name-keyed crate graph. FIXED by the identity-safe graph re-key
+//!   (member entries can no longer be hidden); collisions are flagged
+//!   `AA-RS-008` (fail-closed).
 //!
 //! Black-box style like `tests/compat.rs`: only `std`, drives the real CLI
 //! binary, stages each fixture via a temp-dir copy so the committed fixtures
@@ -241,12 +241,10 @@ fn oss_json_output_is_deterministic() {
 /// depends on. The non-member shadows the member in the lib-name-keyed crate
 /// graph, so the member is silently never analyzed.
 ///
-/// KNOWN BUG (fail-open, follow-up issue): currently the check passes clean
-/// (exit 0) and this test FAILS. Kept `#[ignore]`d so the suite stays green
-/// while the repro stays committed and runnable via
-/// `cargo test -- --ignored` (or the `rustc --test` runner below).
+/// Regression test for the fixed member-shadowing fail-open (#22): the
+/// member must be analyzed despite the same-named non-member (see
+/// `tests/graph_identity.rs` for the unit-level coverage).
 #[test]
-#[ignore = "member-shadowing bug: non-member with same lib name hides the member (fail-open)"]
 fn oss_member_with_shadowed_lib_name_is_still_analyzed() {
     let (_dir, manifest, contract) = stage_fixture("oss-repro-shadow", "shadow");
     let (code, stdout, _stderr) = run_cli(&manifest, &contract, &[]);

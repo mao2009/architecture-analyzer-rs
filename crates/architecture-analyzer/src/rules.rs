@@ -60,6 +60,10 @@ pub fn check(input: &AnalysisInput<'_>) -> Vec<Diagnostic> {
     check_external_crates(input, &mut diagnostics);
     check_unsafe(input, &mut diagnostics);
     check_unresolved(input, &mut diagnostics);
+    // R4 lane A (analysis entry): fail-closed lib-name identity collisions.
+    // A same-named non-member can never hide a member (members keep the lib
+    // key); the collision itself is still unresolvable identity (AA-RS-008).
+    check_graph_identity(input, &mut diagnostics);
     check_module_cycles(input, &mut diagnostics);
     let unused = unused_exceptions(&diagnostics, &input.contract.exceptions);
     let mut diagnostics = apply_exceptions(&diagnostics, &input.contract.exceptions);
@@ -426,6 +430,46 @@ fn check_unresolved(input: &AnalysisInput<'_>, out: &mut Vec<Diagnostic>) {
             });
             out.push(diagnostic);
         }
+    }
+}
+
+/// R4 lane A (analysis entry): every lib-name collision recorded by
+/// `build_crate_graph` is unresolvable identity. Strict mode upgrades to
+/// errors (exit 2 via `cmd_check`); exceptions can never hide `AA-RS-008`
+/// (`exception_matches`/`baseline_matches` reject it on both sides).
+fn check_graph_identity(input: &AnalysisInput<'_>, out: &mut Vec<Diagnostic>) {
+    for conflict in &input.graph.identity_conflicts {
+        let mut diagnostic = Diagnostic::new(
+            RULE_UNRESOLVED,
+            if input.strict {
+                Severity::Error
+            } else {
+                Severity::Warning
+            },
+            format!(
+                "crate lib name '{}' is shared by packages [{}]; dependency identity is ambiguous (fail-closed)",
+                conflict.lib_name,
+                conflict.packages.join(", "),
+            ),
+        );
+        diagnostic.package = Some(conflict.lib_name.clone());
+        diagnostic.contract_ref = Some("graph/identity".to_string());
+        diagnostic.evidence = Some(format!(
+            "lib '{}' provided by packages [{}]{}",
+            conflict.lib_name,
+            conflict.packages.join(", "),
+            if conflict.member_involved {
+                "; workspace member is still analyzed under this lib name"
+            } else {
+                ""
+            },
+        ));
+        diagnostic.precision = Some(Precision::Unresolved);
+        diagnostic.hint = Some(
+            "Rename one lib target (or package) so each workspace member has a unique lib name."
+                .to_string(),
+        );
+        out.push(diagnostic);
     }
 }
 

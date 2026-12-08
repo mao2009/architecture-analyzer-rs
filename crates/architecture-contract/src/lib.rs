@@ -214,8 +214,13 @@ impl Contract {
             // A typo'd glob silently matches nothing and pushes crates into
             // `unclassified` instead of erroring: reject it here (fail-closed).
             // JSON Schema cannot express glob syntax, so the model is the gate.
+            // Inverted ranges (`[z-a]`) compile in glob 0.3 but match
+            // nothing (negated `[!z-a]` matches everything): both are dead
+            // config, so they are rejected alongside syntax errors.
             for pattern in layer.crates.iter().chain(layer.modules.iter()) {
-                if glob::Pattern::new(pattern).is_err() {
+                if glob::Pattern::new(pattern).is_err()
+                    || reversed_range_in_pattern(pattern).is_some()
+                {
                     return Err(ContractError::Invalid(format!(
                         "layer '{}' has invalid glob pattern '{pattern}'",
                         layer.name
@@ -318,6 +323,74 @@ impl Contract {
     }
 }
 
+/// Detect an inverted (`start > end`) `X-Y` range inside any `[...]` class
+/// of `pattern`. Mirrors `glob` 0.3 bracket extraction (a `]` immediately
+/// after `[` / `[!` is literal, `-` at a class edge is literal) and the
+/// `parse_char_specifiers` `X-Y` grouping, so only ranges glob itself would
+/// compile as `CharRange(start, end)` are examined. Returns the first
+/// inverted range (`"z-a"`) for error context, or `None` when every range
+/// is forward (or there is no class).
+fn reversed_range_in_pattern(pattern: &str) -> Option<String> {
+    let chars: Vec<char> = pattern.chars().collect();
+    let mut i = 0;
+    while i < chars.len() {
+        if chars[i] != '[' {
+            i += 1;
+            continue;
+        }
+        // Negated class `[!...]`: glob searches for `]` from index `i + 3`,
+        // so a `]` at `i + 2` is literal content, not the terminator.
+        if i + 4 <= chars.len() && chars[i + 1] == '!' {
+            if let Some(j) = chars[i + 3..].iter().position(|c| *c == ']') {
+                if let Some(range) = reversed_in_class(&chars[i + 2..i + 3 + j]) {
+                    return Some(range);
+                }
+                i += j + 4;
+                continue;
+            }
+            i += 1;
+            continue;
+        }
+        // Plain class `[...]`: search from `i + 2` so `[]...]` keeps the
+        // leading `]` as content, exactly as glob does.
+        if i + 3 <= chars.len() && chars[i + 1] != '!' {
+            if let Some(j) = chars[i + 2..].iter().position(|c| *c == ']') {
+                if let Some(range) = reversed_in_class(&chars[i + 1..i + 2 + j]) {
+                    return Some(range);
+                }
+                i += j + 3;
+                continue;
+            }
+            // Unterminated: `glob::Pattern::new` reports it; not our case.
+            i += 1;
+            continue;
+        }
+        i += 1;
+    }
+    None
+}
+
+/// First inverted `X-Y` range in one already-extracted class body, if any.
+/// Grouping mirrors glob 0.3 `parse_char_specifiers`: `X-Y` consumes three
+/// chars, everything else one, so edge dashes (`[a-]`, `[-a]`) never count
+/// as ranges. Comparison is by Unicode scalar value, matching glob's
+/// `c >= start && c <= end` test (empty when `start > end`).
+fn reversed_in_class(class: &[char]) -> Option<String> {
+    let mut k = 0;
+    while k + 2 < class.len() {
+        if class[k + 1] == '-' {
+            let (start, end) = (class[k], class[k + 2]);
+            if start > end {
+                return Some(format!("{start}-{end}"));
+            }
+            k += 3;
+        } else {
+            k += 1;
+        }
+    }
+    None
+}
+
 fn glob_match(pattern: &str, text: &str) -> bool {
     if glob::Pattern::new(pattern)
         .map(|pattern| pattern.matches(text))
@@ -395,6 +468,33 @@ mod tests {
             "\"architecture-contract\", \"[\"",
         );
         assert!(Contract::from_json_str(&bad).is_err());
+    }
+
+    #[test]
+    fn rejects_reversed_char_range_dead_pattern() {
+        // R4/D RED: `[z-a]` compiles in glob 0.3 but matches nothing, so a
+        // typo'd layer pattern would silently push crates into
+        // `unclassified` instead of erroring. Fail-closed: reject at load.
+        for pattern in ["[z-a]", "[b-a]", "[a-Z]", "[9-0]", "prefix-[z-a]", "[!b-a]"] {
+            let bad = sample().replace("architecture-contract", pattern);
+            let err = Contract::from_json_str(&bad).unwrap_err().to_string();
+            assert!(
+                err.contains("invalid glob"),
+                "reversed range {pattern:?} must fail with an invalid-glob error, got: {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn accepts_forward_char_ranges() {
+        // Forward ranges stay valid: only reversed (`start > end`) is dead.
+        for pattern in ["[a-z]", "[a-c]", "[0-9]", "[A-a]", "[a-]", "[-a]"] {
+            let text = sample().replace("architecture-contract", pattern);
+            assert!(
+                Contract::from_json_str(&text).is_ok(),
+                "forward range {pattern:?} must load"
+            );
+        }
     }
 
     #[test]
