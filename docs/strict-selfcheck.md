@@ -1,0 +1,89 @@
+# Strict self-check inventory (R4/b, issue #31)
+
+The workspace dogfoods its own contract. From the repo root:
+
+```sh
+cargo run -p cargo-architecture -- check            # informational (exit 0 with warnings)
+cargo run -p cargo-architecture -- check --strict   # fail-closed (exit 2 while gaps remain)
+```
+
+`--strict` turns every `AA-RS-008` analysis gap into an error. Each gap in
+the self-check is classified below with exactly one class:
+
+- `legit-dep` — a real dependency the contract allows (not a gap at all).
+- `false-positive` — the engine blamed innocent code (fix the engine).
+- `unsupported` — deliberately unmodeled construct (`include!`, build
+  scripts). Documented, never silently clean.
+- `macro-limit` — unexpanded macro invocation. Fixed by removing the macro
+  from our own sources with a behavior-identical rewrite, or documented
+  with a workaround when the macro is third-party.
+- `cfg-limit` — `#[cfg]`-gated item. All branches are analyzed as written;
+  the gate itself is unresolvable by design. Documented.
+- `real-violation` — a genuine contract breach (fix the code).
+
+Machine-checked by `tests/strict_selfcheck.rs` (run with
+`STRICT_SELFCHECK_REPO_ROOT=$PWD rustc --edition 2021 --test
+tests/strict_selfcheck.rs -o /tmp/strict_selfcheck && /tmp/strict_selfcheck`):
+any finding not on the inventoried list fails the test, and any inventoried
+entry that stops matching fails the test. Gaps are re-classified, never
+silently dropped (no baseline-to-pass, no blanket allows).
+
+## Baseline (before R4/b): 7 findings
+
+| # | File (repo-relative) | Marker | Class |
+|---|----------------------|--------|-------|
+| 1 | `crates/architecture-analyzer/src/diagnostic.rs` (`#[cfg(test)]`, ~line 199) | `cfg-gated` | `cfg-limit` |
+| 2 | `crates/architecture-analyzer/src/rules.rs` (`#[cfg(test)]`, ~line 772) | `cfg-gated` | `cfg-limit` |
+| 3 | `crates/architecture-analyzer/src/rust_analysis.rs` (`#[cfg(test)]`, ~line 1952) | `cfg-gated` | `cfg-limit` |
+| 4 | `crates/architecture-contract/src/lib.rs` (`#[cfg(test)]`, ~line 337) | `cfg-gated` | `cfg-limit` |
+| 5 | `crates/architecture-contract/src/lib.rs` (`#[cfg(test)]`, ~line 587) | `cfg-gated` | `cfg-limit` |
+| 6 | `crates/cargo-architecture/src/main.rs` (`serde_json::json!` template, ~line 171) | `macro-expansion` | `macro-limit` (fixed) |
+| 7 | `crates/cargo-architecture/src/main.rs` (`serde_json::json!` graph JSON, ~line 557) | `macro-expansion` | `macro-limit` (fixed) |
+
+(Line numbers are indicative; the test matches on file + marker, not line.)
+
+## Findings 1–5: `cfg-limit` (residual, strict still exit 2)
+
+- **Cause.** Each site is a `#[cfg(test)]` unit-test module gate. The
+  engine analyzes every branch as written (test code included) and records
+  the unresolvable gate as an `AA-RS-008` marker — fail-closed by design
+  (see `docs/limitations.md`: "`cfg` / Cargo-feature-gated branches").
+- **Fix-or-limit.** Limit, not fixable safety-preservingly from this lane:
+  the gated code is real code (it runs under `cargo test`), and a blanket
+  `#[cfg(test)]` exclusion would silence genuinely gated items elsewhere —
+  that is contract weakening, explicitly prohibited (no macro/cfg blanket
+  exclusions, no baselining to pass). The three sites outside
+  `rust_analysis.rs` are additionally outside lane-B ownership (read-only).
+- **Workaround.** None needed for day-to-day use: non-strict `check` still
+  reports these as warnings (exit 0) and CI's non-strict self-check passes.
+  `--strict` on this repo intentionally stays red (exit 2) until a future,
+  safety-preserving resolution lands; see "Residual" below.
+
+## Findings 6–7: `macro-limit` (fixed by R4/b)
+
+- **Cause.** `crates/cargo-architecture/src/main.rs` built two JSON
+  documents with `serde_json::json!` (the `init` starter-contract template
+  and the `graph --format json` edge list). The engine never expands
+  macros, so both invocations were inventoried as `macro-expansion` gaps —
+  even though `json!` with literal keys cannot introduce module
+  dependencies. The SARIF renderer in the same file already used explicit
+  `Map` construction and reported no gap, proving the pattern.
+- **Fix.** Replaced both `json!` invocations with explicit
+  `serde_json::Map` construction (`init_template()` helper for the
+  template, inline `Map` inserts for the graph edges). No logic change:
+  same keys, values, and nesting (`serde_json::Map` normalizes key order
+  either way, since `preserve_order` is off).
+- **Proof of behavior identity.** Before/after byte comparison:
+  `init` output and `graph --format json` output are byte-identical
+  (`diff` clean). `tests/strict_selfcheck.rs::strict_selfcheck_no_macro_gaps_in_own_cli`
+  guards against regression.
+- **Workaround.** Not applicable (fixed at the source).
+
+## Residual (release Blocker)
+
+After R4/b, `check --strict` on this repo reports **5 findings** (all
+`cfg-limit`, findings 1–5) and exits **2**. This is the expected,
+safety-preserving state: strict exits 0 only when zero gaps remain, and
+closing the `#[cfg(test)]` residuals would require either a blanket
+exclusion (prohibited weakening) or per-site engine work owned by other
+lanes. Do not baseline, allow, or exclude these to force exit 0.
