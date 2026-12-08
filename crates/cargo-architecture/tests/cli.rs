@@ -108,10 +108,23 @@ fn json_output_is_valid_and_sorted() {
 
 #[test]
 fn repeated_runs_are_byte_identical() {
+    // R4/D determinism counts: byte identity plus explicit diagnostic
+    // counts, so a silent row drop can never hide behind equal exits.
     let first = check("banned-crate-dep", &["--format", "json"]);
     let second = check("banned-crate-dep", &["--format", "json"]);
     assert_eq!(first.0, second.0);
     assert_eq!(first.1, second.1);
+    let first_json: serde_json::Value = serde_json::from_str(&first.1).unwrap();
+    let second_json: serde_json::Value = serde_json::from_str(&second.1).unwrap();
+    let first_items = first_json.as_array().expect("top-level array");
+    let second_items = second_json.as_array().expect("top-level array");
+    assert!(!first_items.is_empty(), "fixture must yield findings");
+    assert_eq!(
+        first_items.len(),
+        second_items.len(),
+        "diagnostic counts must be stable across runs"
+    );
+    assert_eq!(first.0, 1, "violating fixture must exit 1");
 }
 
 #[test]
@@ -464,9 +477,13 @@ fn r3_sarif_descriptors_cover_full_registry() {
 }
 
 #[test]
-fn r3_sarif_descriptor_set_matches_emitted_ids() {
-    // Descriptor-set == emitted-ID-set contract: every ruleId in results
-    // must have a matching descriptor (fail-closed: no orphan findings).
+fn r3_sarif_emitted_ids_are_subset_of_descriptors() {
+    // R4/D (B F-04): renamed to state the actual subset semantics. The
+    // descriptor set always covers the full canonical registry (see
+    // `r3_sarif_descriptors_cover_full_registry`); the emitted result IDs
+    // need only be a subset (a clean run emits zero results but still
+    // carries every descriptor). Fail-closed direction: no orphan finding
+    // without a descriptor.
     let (code, stdout, _) = check("banned-crate-dep", &["--format", "sarif"]);
     assert_eq!(code, 1, "{stdout}");
     let value: serde_json::Value = serde_json::from_str(&stdout).unwrap();
@@ -491,29 +508,76 @@ fn r3_sarif_descriptor_set_matches_emitted_ids() {
 
 #[test]
 fn r3_identical_finding_across_three_formats() {
-    // Same genuine violation must surface with the same rule ID in all
-    // three `check` formats; exit codes are unchanged (1 = violations).
+    // R4/D (B F-05): the same genuine violations must surface with the
+    // same IDs, the same total/per-rule counts, and the same messages in
+    // all three `check` formats; exit codes are unchanged (1 = violations).
+    // ID presence alone would hide a format that drops or duplicates rows.
     let (human_code, human_out, _) = check("banned-crate-dep", &["--format", "human"]);
     let (json_code, json_out, _) = check("banned-crate-dep", &["--format", "json"]);
     let (sarif_code, sarif_out, _) = check("banned-crate-dep", &["--format", "sarif"]);
     assert_eq!(human_code, 1, "{human_out}");
     assert_eq!(json_code, 1, "{json_out}");
     assert_eq!(sarif_code, 1, "{sarif_out}");
-    assert!(human_out.contains("AA-RS-001"), "{human_out}");
     let json: serde_json::Value = serde_json::from_str(&json_out).unwrap();
-    assert!(
-        json.as_array()
-            .unwrap()
-            .iter()
-            .any(|item| item["rule_id"] == "AA-RS-001"),
-        "{json_out}"
-    );
+    let items = json.as_array().expect("top-level array");
+    assert!(!items.is_empty(), "fixture must yield findings: {json_out}");
     let sarif: serde_json::Value = serde_json::from_str(&sarif_out).unwrap();
     let results = sarif["runs"][0]["results"].as_array().unwrap();
-    assert!(
-        results.iter().any(|result| result["ruleId"] == "AA-RS-001"),
-        "{sarif_out}"
+    // Total counts agree across formats (human total from the summary line).
+    let human_total: usize = human_out
+        .lines()
+        .find_map(|line| line.strip_suffix(" finding(s)."))
+        .and_then(|count| count.trim().parse().ok())
+        .expect("human output ends with a `<n> finding(s).` summary");
+    assert_eq!(
+        human_total,
+        items.len(),
+        "human total must equal JSON row count:\n{human_out}\n{json_out}"
     );
+    assert_eq!(
+        results.len(),
+        items.len(),
+        "SARIF result count must equal JSON row count:\n{sarif_out}\n{json_out}"
+    );
+    // Per-rule counts agree (AA-RS-001 must be present and identical).
+    let json_rule_count = items
+        .iter()
+        .filter(|item| item["rule_id"] == "AA-RS-001")
+        .count();
+    assert!(json_rule_count >= 1, "{json_out}");
+    let human_rule_count = human_out
+        .lines()
+        .filter(|line| line.contains("[AA-RS-001]"))
+        .count();
+    let sarif_rule_count = results
+        .iter()
+        .filter(|result| result["ruleId"] == "AA-RS-001")
+        .count();
+    assert_eq!(
+        human_rule_count, json_rule_count,
+        "human AA-RS-001 line count must match JSON:\n{human_out}\n{json_out}"
+    );
+    assert_eq!(
+        sarif_rule_count, json_rule_count,
+        "SARIF AA-RS-001 count must match JSON:\n{sarif_out}\n{json_out}"
+    );
+    // Messages agree: every JSON message surfaces verbatim in the human
+    // line and in the SARIF result text.
+    let sarif_texts: Vec<&str> = results
+        .iter()
+        .filter_map(|result| result["message"]["text"].as_str())
+        .collect();
+    for item in items {
+        let message = item["message"].as_str().expect("message string");
+        assert!(
+            human_out.contains(message),
+            "human output must carry message {message:?}:\n{human_out}"
+        );
+        assert!(
+            sarif_texts.contains(&message),
+            "SARIF output must carry message {message:?}:\n{sarif_out}"
+        );
+    }
 }
 
 #[test]
