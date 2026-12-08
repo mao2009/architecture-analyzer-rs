@@ -321,6 +321,93 @@ fn load(cli: &Cli) -> Result<Loaded, String> {
     Ok(Loaded { contract, manifest })
 }
 
+/// R4 lane A (member iteration): merge a same-lib member analysis into the
+/// accumulated one. Extends every collection and re-sorts the ordered vecs so
+/// the merged result stays deterministic; final diagnostics are sorted by
+/// `rules::check` regardless, so merge order cannot affect output bytes.
+fn merge_source_analysis(
+    into: &mut architecture_analyzer::rust_analysis::SourceAnalysis,
+    from: architecture_analyzer::rust_analysis::SourceAnalysis,
+) {
+    into.modules.extend(from.modules);
+    into.module_dependencies.extend(from.module_dependencies);
+    into.api_usages.extend(from.api_usages);
+    into.unsafe_usages.extend(from.unsafe_usages);
+    into.unresolved.extend(from.unresolved);
+    for (alias, original) in from.aliases {
+        into.aliases.entry(alias).or_insert(original);
+    }
+    into.scoped_aliases.extend(from.scoped_aliases);
+    into.reexports.extend(from.reexports);
+    for item in from.glob_reexports {
+        into.glob_reexports.insert(item);
+    }
+    into.glob_uses.extend(from.glob_uses);
+    for item in from.path_attr_mods {
+        into.path_attr_mods.insert(item);
+    }
+    for item in from.local_bindings {
+        into.local_bindings.insert(item);
+    }
+    {
+        use std::collections::HashSet;
+        let mut seen = HashSet::new();
+        into.modules
+            .retain(|module| seen.insert(module.path.clone()));
+        into.modules.sort_by(|a, b| a.path.cmp(&b.path));
+    }
+    into.module_dependencies.sort_by(|a, b| {
+        (&a.from_module, &a.to_module, &a.file, a.line).cmp(&(
+            &b.from_module,
+            &b.to_module,
+            &b.file,
+            b.line,
+        ))
+    });
+    into.api_usages.sort_by(|a, b| {
+        (
+            &a.from_module,
+            &a.path,
+            &a.file,
+            a.line,
+            a.column,
+            a.is_call,
+        )
+            .cmp(&(
+                &b.from_module,
+                &b.path,
+                &b.file,
+                b.line,
+                b.column,
+                b.is_call,
+            ))
+    });
+    into.unsafe_usages.sort_by(|a, b| {
+        (&a.file, a.line, format!("{:?}", a.kind)).cmp(&(&b.file, b.line, format!("{:?}", b.kind)))
+    });
+    into.unresolved.sort_by(|a, b| {
+        (&a.file, a.line, &a.reason, &a.detail).cmp(&(&b.file, b.line, &b.reason, &b.detail))
+    });
+    into.scoped_aliases.sort_by(|a, b| {
+        (&a.scope_module, &a.alias, &a.original).cmp(&(&b.scope_module, &b.alias, &b.original))
+    });
+    into.reexports.sort_by(|a, b| {
+        (&a.exporting_module, &a.exported_name, &a.target).cmp(&(
+            &b.exporting_module,
+            &b.exported_name,
+            &b.target,
+        ))
+    });
+    into.glob_uses.sort_by(|a, b| {
+        (&a.from_module, &a.target, &a.file, a.line).cmp(&(
+            &b.from_module,
+            &b.target,
+            &b.file,
+            b.line,
+        ))
+    });
+}
+
 fn analyze(
     loaded: &Loaded,
     strict: bool,
@@ -335,7 +422,13 @@ fn analyze(
     // Normalize (absolute + lexical `..` resolution) so `rel()` can strip
     // this prefix from the absolute paths cargo metadata reports.
     let workspace_root = architecture_analyzer::normalize_path(&manifest_parent);
-    let mut sources = BTreeMap::new();
+    let mut sources: BTreeMap<String, architecture_analyzer::rust_analysis::SourceAnalysis> =
+        BTreeMap::new();
+    // R4 lane A (member iteration): every member node is analyzed, even when
+    // several members share one lib name. Same-lib analyses merge (extend +
+    // re-sort) instead of last-writer-wins so no member is ever hidden; the
+    // lib-name collision itself is reported as AA-RS-008 by
+    // `rules::check_graph_identity` (fail-closed, never clean).
     for node in graph.nodes.values().filter(|node| node.is_workspace_member) {
         let crate_dir = node
             .manifest_path
@@ -344,7 +437,11 @@ fn analyze(
             .unwrap_or_else(|| workspace_root.clone());
         let analysis = analyze_crate_sources(&node.name, &crate_dir)
             .map_err(|source| format!("source analysis failed: {source}"))?;
-        sources.insert(node.name.clone(), analysis);
+        if let Some(existing) = sources.get_mut(&node.name) {
+            merge_source_analysis(existing, analysis);
+        } else {
+            sources.insert(node.name.clone(), analysis);
+        }
     }
     let input = AnalysisInput {
         contract: &loaded.contract,
