@@ -40,18 +40,16 @@ non-`UNRESOLVED` precision). Plus 1 × AA-RS-004: member
 
 ## False positives / false negatives
 
-- **False negatives (real bug, follow-up issue filed): `itoa` reports zero
-  findings.** Library-level analysis of the same sources finds 10 `unsafe`
-  blocks and 20 unresolved markers, but the CLI reports none — even under
-  `--strict`. Root cause: the crate graph is keyed by lib target name, and
-  `itoa`'s dev-dependency `criterion` pulls crates.io `itoa`, whose node
-  overwrites the workspace member under key `itoa`. Zero workspace members
-  remain, so nothing is analyzed and the check passes clean (fail-open).
-  Minimal offline repro is committed as `tests/fixtures/oss-repro-shadow/`
-  (member + excluded path package sharing one lib name); the `#[ignore]`d
-  test `oss_member_with_shadowed_lib_name_is_still_analyzed` FAILS on current
-  `main` and passes once the bug is fixed (follow-up: issue #22). No in-lane `src/` fix: re-keying
-  the graph is not byte-trivial, and `src/` is out of lane scope.
+- **False negative that was a real bug, now FIXED (was: `itoa` reports zero
+  findings).** Library-level analysis found 10 `unsafe` blocks and 20
+  unresolved markers, but the CLI reported none: the crate graph was keyed
+  by lib target name, and `itoa`'s dev-dependency `criterion` pulls
+  crates.io `itoa`, whose node overwrote the workspace member. Fixed by the
+  identity-safe graph re-key (member entries can no longer be hidden by a
+  same-named non-member; collisions emit fail-closed `AA-RS-008`). Covered
+  by `tests/graph_identity.rs` plus the now-enabled
+  `oss_member_with_shadowed_lib_name_is_still_analyzed` (was `#[ignore]`d,
+  tracked as issue #22).
 - **`unsafe` hidden inside `macro_rules!` bodies is invisible by design**
   (documented in `docs/limitations.md`); expansion sites still emit
   `macro-expansion` markers, so the gap is fail-closed, not silent — verified
@@ -96,10 +94,9 @@ non-`UNRESOLVED` precision). Plus 1 × AA-RS-004: member
 | `oss-repro-macro-hidden` | `itoa` | direct `unsafe` → AA-RS-006; `macro_rules!` def + expansion → AA-RS-008; `#[cfg(feature)] use` → AA-RS-008; strict exit 2 |
 | `oss-repro-include-glob` | `thiserror` | `include!` → AA-RS-008 `UNSUPPORTED`; cross-crate glob → AA-RS-008 `UNRESOLVED`; default exit 0, strict exit 2 |
 | `oss-repro-cfg-alias` | `serde_core` | cfg-exclusive duplicate aliases → `ambiguous-alias` + `cfg-gated`; strict exit 2 |
-| `oss-repro-shadow` | `itoa` + `criterion` | member-shadowing fail-open (KNOWN BUG, issue #22; `#[ignore]`d failing test) |
+| `oss-repro-shadow` | `itoa` + `criterion` | member-shadowing fail-open (FIXED; regression test enabled, was issue #22) |
 
-Run: `COMPAT_REPO_ROOT=$PWD rustc --edition 2021 --test tests/oss_repro.rs -o /tmp/oss_repro && /tmp/oss_repro`
-(plus `/tmp/oss_repro --ignored` to reproduce the shadowing bug).
+Run: `COMPAT_REPO_ROOT=$PWD rustc --edition 2021 --test tests/oss_repro.rs -o /tmp/oss_repro && /tmp/oss_repro`.
 
 ---
 

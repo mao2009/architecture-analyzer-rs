@@ -1,0 +1,20 @@
+{
+  "schema_version": 1,
+  "layers": [
+    { "name": "app", "crates": ["fx_mods"] },
+    { "name": "inner", "modules": ["fx_mods::inline_outer::*", "fx_mods::origin::*"] }
+  ],
+  "rules": {
+    "allow": [],
+    "deny": [{ "from": "app", "to": "inner", "reason": "Probe: app must not depend on inner in this fixture." }],
+    "banned_apis": [
+      {
+        "path": "std::env::var",
+        "layers": ["app"],
+        "reason": "Probe: alias rewrite must stay ban-catchable."
+      }
+    ],
+    "unsafe_policy": { "mode": "deny" }
+  },
+  "unclassified": { "mode": "deny" }
+}

@@ -119,3 +119,54 @@ determinism (byte-identical across runs and checkouts) are pinned by
 Guarantee restated: anything the engine cannot see is reported
 (`AA-RS-008`) instead of being treated as clean, and `--strict` turns
 every gap above into an error (exit code 2).
+
+## R4/d precision-ext matrix (issue #33; pinned by `tests/precision_ext.rs`)
+
+Honest labels from code + tests; nothing here is a blanket SUPPORTED.
+Fixtures live under `tests/fixtures/precision-ext-*/` (temp-copied per run;
+determinism is byte-identical across runs and checkouts, like
+`tests/precision.rs`).
+
+- **Glob contract patterns**: `*` / `?` / `[...]` / `[!...]` per glob 0.3
+  (`{a,b}` is literal, matching is case-sensitive, `*` crosses `::`, `-`
+  and `_` fold on both sides, first layer match wins). SUPPORTED with one
+  fail-closed gate: a pattern that compiles but can never match (inverted
+  range `[z-a]`, likewise `[b-a]`, `[a-Z]`, `[9-0]`, including inside
+  `[!...]` and multi-class patterns) is a **load error** (`invalid glob
+  pattern`, exit 2), never a silent empty layer; syntax errors were already
+  rejected. Ranges at class edges (`[a-]`, `[-a]`) stay valid literals.
+- **Modules**: nested + inline modules and use-trees including nested
+  groups (`use a::{b, c::{d}}`) are SUPPORTED (proven by AA-RS-002 firing
+  through them across a tests-only layer split, not by marker absence).
+  Scoped aliases are SUPPORTED (bans fire through the alias); shadowing
+  stays PARTIALLY (module-granular `shadowed-alias`, see R3/d section).
+  Single-hop `pub use` re-exports are SUPPORTED (written path and resolved
+  origin both recorded; the origin edge fires). `#[path]` overrides are
+  PARTIALLY (declaration recorded + `path-attribute` marker; the alternate
+  layout is not followed, and `cfg_attr(path = ..)` additionally carries
+  `cfg-gated` because the condition is not evaluated).
+- **Globs in source**: internal `crate::` / `self::` / `super::` globs are
+  SUPPORTED (stay internal, no marker, no false layer violation); external
+  `*` globs are UNRESOLVED (`glob-import`, `--strict` exit 2).
+- **Macros**: benign `format!` / `vec!` / `assert!` / … (fixed list in
+  `rust_analysis.rs`) are SUPPORTED (no marker). Non-benign invocations and
+  `macro_rules!` definitions are UNRESOLVED (`macro-expansion`; bodies are
+  never expanded, so an `unsafe` item hidden in a macro body is invisible
+  to the unsafe rule and the marker is what keeps the file non-clean).
+  `include!` is UNSUPPORTED (`include-macro` with UNSUPPORTED precision;
+  out-of-tree code is never analyzed). A present `build.rs` is UNRESOLVED
+  (`build-script`).
+- **`cfg`**: PARTIALLY throughout. `#[cfg]`-gated items are flagged
+  (`cfg-gated`) but analyzed as written (a ban inside a gated fn still
+  fires); gating itself is never resolved. A derive-only
+  `#[cfg_attr(.., derive(..))]` is correctly not gating (no marker).
+- **Cargo edges**: normal / dev / build kinds, renames, optional flags,
+  requested `features`, workspace inheritance (`workspace = true` via the
+  nearest `[workspace]` ancestor, incl. table-form headers), and
+  proc-macro dependency edges are SUPPORTED (all recorded on the graph;
+  dev/build violations report at most as warnings by rule design).
+  Target-conditional deps are PARTIALLY (`target_specific` recorded;
+  gating itself is not flagged and graph presence is unconditional).
+  Proc-macro *expansion* is UNSUPPORTED (call-site `macro-expansion`
+  marker); `use proc_macro::...` inside a derive crate is UNRESOLVED
+  (`undeclared-external`: the implicit crate is not a manifest key).

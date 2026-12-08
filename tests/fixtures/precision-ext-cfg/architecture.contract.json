@@ -1,0 +1,15 @@
+{
+  "schema_version": 1,
+  "layers": [{ "name": "app", "crates": ["fx_cfgext"] }],
+  "rules": {
+    "allow": [],
+    "banned_apis": [
+      {
+        "path": "std::env::set_var",
+        "reason": "Probe: gated items are still analyzed as written."
+      }
+    ],
+    "unsafe_policy": { "mode": "deny" }
+  },
+  "unclassified": { "mode": "deny" }
+}

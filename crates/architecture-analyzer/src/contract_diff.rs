@@ -67,6 +67,7 @@ pub fn diff_contracts(trusted: &Contract, candidate: &Contract) -> ContractDiff 
     let mut weakening: Vec<String> = Vec::new();
     let mut strengthening: Vec<String> = Vec::new();
 
+    diff_schema_version(trusted, candidate, &mut weakening);
     diff_allow_deny(trusted, candidate, &mut weakening, &mut strengthening);
     diff_layers(trusted, candidate, &mut weakening, &mut strengthening);
     diff_banned_apis(trusted, candidate, &mut weakening, &mut strengthening);
@@ -261,6 +262,18 @@ fn entry_key(entry: &architecture_contract::BaselineEntry) -> String {
         entry.line.map(|line| line.to_string()).unwrap_or_default(),
         entry.message.as_deref().unwrap_or_default(),
     )
+}
+
+fn diff_schema_version(trusted: &Contract, candidate: &Contract, weakening: &mut Vec<String>) {
+    // The loader rejects unsupported versions, but programmatically built
+    // contracts can still skew: any version change is unresolvable skew
+    // and fails closed as weakening, never neutral.
+    if trusted.schema_version != candidate.schema_version {
+        weakening.push(format!(
+            "schema version changed from '{}' to '{}' (unresolvable skew, fail-closed)",
+            trusted.schema_version, candidate.schema_version
+        ));
+    }
 }
 
 fn pair_set(pairs: &[architecture_contract::DependencyRule]) -> BTreeSet<(String, String)> {
@@ -587,8 +600,28 @@ fn diff_exceptions(
 ) {
     let trusted_set: BTreeSet<String> = trusted.exceptions.iter().map(exception_key).collect();
     let candidate_set: BTreeSet<String> = candidate.exceptions.iter().map(exception_key).collect();
+    let candidate_by_key: BTreeMap<String, &architecture_contract::Exception> = candidate
+        .exceptions
+        .iter()
+        .map(|exception| (exception_key(exception), exception))
+        .collect();
     for key in candidate_set.difference(&trusted_set) {
-        weakening.push(format!("exception added (hides findings): {key}"));
+        // A wildcard exception (rule only, no package/module/file/line)
+        // suppresses every finding for that rule: call out the blanket
+        // scope explicitly so reviewers see the broadest single edit.
+        let blanket = candidate_by_key.get(key).is_some_and(|exception| {
+            exception.package.is_none()
+                && exception.module.is_none()
+                && exception.file.is_none()
+                && exception.line.is_none()
+        });
+        if blanket {
+            weakening.push(format!(
+                "blanket exception added (hides all findings for this rule): {key}"
+            ));
+        } else {
+            weakening.push(format!("exception added (hides findings): {key}"));
+        }
     }
     for key in trusted_set.difference(&candidate_set) {
         strengthening.push(format!("exception removed (cleanup): {key}"));

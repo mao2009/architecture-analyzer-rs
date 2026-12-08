@@ -75,3 +75,71 @@ Without all three, tamper-evidence is advisory only.
   syntactically; reformulations that preserve the matched set still read as
   weakening + strengthening (overall weakening). Prefer minimal diffs and
   CODEOWNERS review for renames.
+
+## Appendix: adversarial pairs (R4) and trust boundary
+
+R4 pins one committed adversarial pair per attack shape under
+`tests/fixtures/tamper-*/`, each with a weakening candidate and a clean
+`candidate-ok` (or a documented absence for deletion/move). The library
+behavior for every pair is pinned in
+`crates/architecture-analyzer/tests/tamper_adversarial.rs` (contract-level
+pairs) alongside the pre-existing `contract_diff.rs` suite.
+
+### Detected by the diff (`AA-RS-013`, Warning by default, Error under `--strict`)
+
+- deny deletion (`tamper-deny-deletion`)
+- allowlist bloat (`tamper-allowlist-bloat`)
+- layer hollowing (`tamper-layer-hollowing`)
+- constraint removal: deny + banned API + denied-crate removal in one edit
+  (`tamper-constraint-removal`)
+- severity downgrade (`tamper-severity-downgrade`); strict off escalates the
+  same diff to Error (`tamper-strict-off`)
+- exclusion dirs: `unclassified` relaxed to `allow`, hiding whole
+  directories (`tamper-exclusion-dirs`, `tamper-exclusions`)
+- blanket exception: one wildcard exception (rule only, no
+  package/module/file/line) hiding every finding for a rule, called out as
+  `blanket exception added` (`tamper-blanket-exception`)
+- exception flood (`tamper-exception-flood`)
+- baseline regen (`tamper-baseline-regen`; `diff_baselines`)
+- contract delete/move: missing candidate is fail-closed `AA-RS-013` with
+  `Precision::Unresolved`, never clean (`tamper-contract-deletion`,
+  `tamper-contract-move`); a move CI does not track is deletion
+- path narrowing: banned API narrowed from all layers to scoped layers
+  (`tamper-path-narrowing`)
+- version downgrade: unsupported `schema_version` fails to load
+  (fail-closed `UNRESOLVED`); programmatic version skew is weakening, never
+  neutral (`tamper-version-downgrade`)
+- simultaneous contract+checker change (`tamper-simultaneous`): the contract
+  half still classifies as weakening -- see the boundary below
+
+Legitimate redesign that only strengthens (`tamper-legit-redesign`) and
+pure string-change churn (`tamper-neutral`: reason/description rewording,
+ordering) stay clean in both modes. String-change vs real weakening is
+decided on enforced sets only: `reason`/`description` text and ordering
+are ignored by construction.
+
+### Owned by external protection (the diff cannot see these)
+
+The analyzer never parses CI configuration, never pins its own binary,
+and never observes exit-code handling. These committed pairs document the
+range external protection owns; the tool makes no claim over them:
+
+- CI workflow change: `--strict` dropped from the gate
+  (`tamper-ci-workflow-change`)
+- analyzer step removal: the `diff` step vanishes from the workflow
+  (`tamper-analyzer-step-removal`)
+- exit-code ignore: `|| true` swallows the gate's verdict
+  (`tamper-exit-code-ignore`)
+- continue-on-error: `continue-on-error: true` keeps a failing gate green
+  (`tamper-continue-on-error`)
+- simultaneous contract+checker change: when checker and target change
+  together, a compromised gate can report clean. There is no full prevention
+  inside this repository: pin the checker version (immutable CI
+  image), require branch protection + CODEOWNERS on workflows, contracts,
+  baselines, and the `tamper-*` fixtures themselves, and pass `--trusted`
+  explicitly from the protected ref.
+
+Without that external protection, tamper-evidence is advisory only: the
+tool reports weakening it can see, humans plus protected CI own the rest.
+No overclaim is intended -- anything outside the diff's inputs is outside
+its guarantee.

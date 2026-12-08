@@ -1,0 +1,12 @@
+{
+  "schema_version": 1,
+  "layers": [
+    { "name": "lib", "crates": ["fx_lib", "fx_dev", "fx_build", "fx_target", "fx_shared", "fx_derive"] },
+    { "name": "app", "crates": ["fx_app"] }
+  ],
+  "rules": {
+    "allow": [{ "from": "app", "to": "lib" }],
+    "unsafe_policy": { "mode": "deny" }
+  },
+  "unclassified": { "mode": "deny" }
+}

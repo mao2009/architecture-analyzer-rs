@@ -136,6 +136,109 @@ fn resolve_contract(cli: &Cli, manifest: &Path) -> PathBuf {
         .unwrap_or_else(|| default_contract(manifest))
 }
 
+/// Starter contract document for `init`, built with explicit `Map`
+/// inserts instead of `serde_json::json!` (see `cmd_init`). Behavior is
+/// identical to the previous macro form: same keys, values, and nesting.
+fn init_template() -> serde_json::Value {
+    fn layer(name: &str, krate: &str, description: &str) -> serde_json::Value {
+        let mut map = serde_json::Map::new();
+        map.insert(
+            "name".to_string(),
+            serde_json::Value::String(name.to_string()),
+        );
+        map.insert(
+            "crates".to_string(),
+            serde_json::Value::Array(vec![serde_json::Value::String(krate.to_string())]),
+        );
+        map.insert(
+            "description".to_string(),
+            serde_json::Value::String(description.to_string()),
+        );
+        serde_json::Value::Object(map)
+    }
+    fn edge(from: &str, to: &str, reason: Option<&str>) -> serde_json::Value {
+        let mut map = serde_json::Map::new();
+        map.insert(
+            "from".to_string(),
+            serde_json::Value::String(from.to_string()),
+        );
+        map.insert("to".to_string(), serde_json::Value::String(to.to_string()));
+        if let Some(reason) = reason {
+            map.insert(
+                "reason".to_string(),
+                serde_json::Value::String(reason.to_string()),
+            );
+        }
+        serde_json::Value::Object(map)
+    }
+    fn mode(value: &str) -> serde_json::Value {
+        let mut map = serde_json::Map::new();
+        map.insert(
+            "mode".to_string(),
+            serde_json::Value::String(value.to_string()),
+        );
+        serde_json::Value::Object(map)
+    }
+    let mut rules = serde_json::Map::new();
+    rules.insert(
+        "allow".to_string(),
+        serde_json::Value::Array(vec![
+            edge("cli", "analyzer", None),
+            edge("analyzer", "contract", None),
+        ]),
+    );
+    rules.insert(
+        "deny".to_string(),
+        serde_json::Value::Array(vec![
+            edge(
+                "contract",
+                "analyzer",
+                Some("Contract layer must stay dependency-free."),
+            ),
+            edge("contract", "cli", None),
+            edge(
+                "analyzer",
+                "cli",
+                Some("Analysis logic must not depend on the CLI."),
+            ),
+        ]),
+    );
+    rules.insert(
+        "banned_apis".to_string(),
+        serde_json::Value::Array(Vec::new()),
+    );
+    rules.insert(
+        "denied_external_crates".to_string(),
+        serde_json::Value::Array(Vec::new()),
+    );
+    rules.insert("unsafe_policy".to_string(), mode("warn"));
+    let mut template = serde_json::Map::new();
+    template.insert("schema_version".to_string(), serde_json::Value::from(1));
+    template.insert(
+        "layers".to_string(),
+        serde_json::Value::Array(vec![
+            layer(
+                "contract",
+                "architecture-contract",
+                "Architecture contract model; depends on nothing.",
+            ),
+            layer(
+                "analyzer",
+                "architecture-analyzer",
+                "Analysis engine; may depend on contract.",
+            ),
+            layer(
+                "cli",
+                "cargo-architecture",
+                "CLI only; must not contain analysis logic.",
+            ),
+        ]),
+    );
+    template.insert("rules".to_string(), serde_json::Value::Object(rules));
+    template.insert("unclassified".to_string(), mode("warn"));
+    serde_json::Value::Object(template)
+}
+
 fn cmd_init(cli: &Cli, force: bool) -> Result<ExitCode, String> {
     let manifest = resolve_manifest(cli);
     let contract_path = resolve_contract(cli, &manifest);
@@ -168,29 +271,12 @@ fn cmd_init(cli: &Cli, force: bool) -> Result<ExitCode, String> {
             contract_path.display()
         ));
     }
-    let template = serde_json::json!({
-        "schema_version": 1,
-        "layers": [
-            {"name": "contract", "crates": ["architecture-contract"], "description": "Architecture contract model; depends on nothing."},
-            {"name": "analyzer", "crates": ["architecture-analyzer"], "description": "Analysis engine; may depend on contract."},
-            {"name": "cli", "crates": ["cargo-architecture"], "description": "CLI only; must not contain analysis logic."}
-        ],
-        "rules": {
-            "allow": [
-                {"from": "cli", "to": "analyzer"},
-                {"from": "analyzer", "to": "contract"}
-            ],
-            "deny": [
-                {"from": "contract", "to": "analyzer", "reason": "Contract layer must stay dependency-free."},
-                {"from": "contract", "to": "cli"},
-                {"from": "analyzer", "to": "cli", "reason": "Analysis logic must not depend on the CLI."}
-            ],
-            "banned_apis": [],
-            "denied_external_crates": [],
-            "unsafe_policy": {"mode": "warn"}
-        },
-        "unclassified": {"mode": "warn"}
-    });
+    // Built with explicit `Map` inserts (no `json!` macro) so the CLI's
+    // own sources stay free of macro-expansion gaps the analyzer reports
+    // as AA-RS-008 under `--strict`. The emitted document is identical to
+    // the previous `json!` form (same keys, values, and nesting; object
+    // key order is normalized by `serde_json::Map` either way).
+    let template = init_template();
     if let Some(parent) = contract_path.parent() {
         if !parent.as_os_str().is_empty() {
             std::fs::create_dir_all(parent).map_err(|source| {
@@ -235,6 +321,93 @@ fn load(cli: &Cli) -> Result<Loaded, String> {
     Ok(Loaded { contract, manifest })
 }
 
+/// R4 lane A (member iteration): merge a same-lib member analysis into the
+/// accumulated one. Extends every collection and re-sorts the ordered vecs so
+/// the merged result stays deterministic; final diagnostics are sorted by
+/// `rules::check` regardless, so merge order cannot affect output bytes.
+fn merge_source_analysis(
+    into: &mut architecture_analyzer::rust_analysis::SourceAnalysis,
+    from: architecture_analyzer::rust_analysis::SourceAnalysis,
+) {
+    into.modules.extend(from.modules);
+    into.module_dependencies.extend(from.module_dependencies);
+    into.api_usages.extend(from.api_usages);
+    into.unsafe_usages.extend(from.unsafe_usages);
+    into.unresolved.extend(from.unresolved);
+    for (alias, original) in from.aliases {
+        into.aliases.entry(alias).or_insert(original);
+    }
+    into.scoped_aliases.extend(from.scoped_aliases);
+    into.reexports.extend(from.reexports);
+    for item in from.glob_reexports {
+        into.glob_reexports.insert(item);
+    }
+    into.glob_uses.extend(from.glob_uses);
+    for item in from.path_attr_mods {
+        into.path_attr_mods.insert(item);
+    }
+    for item in from.local_bindings {
+        into.local_bindings.insert(item);
+    }
+    {
+        use std::collections::HashSet;
+        let mut seen = HashSet::new();
+        into.modules
+            .retain(|module| seen.insert(module.path.clone()));
+        into.modules.sort_by(|a, b| a.path.cmp(&b.path));
+    }
+    into.module_dependencies.sort_by(|a, b| {
+        (&a.from_module, &a.to_module, &a.file, a.line).cmp(&(
+            &b.from_module,
+            &b.to_module,
+            &b.file,
+            b.line,
+        ))
+    });
+    into.api_usages.sort_by(|a, b| {
+        (
+            &a.from_module,
+            &a.path,
+            &a.file,
+            a.line,
+            a.column,
+            a.is_call,
+        )
+            .cmp(&(
+                &b.from_module,
+                &b.path,
+                &b.file,
+                b.line,
+                b.column,
+                b.is_call,
+            ))
+    });
+    into.unsafe_usages.sort_by(|a, b| {
+        (&a.file, a.line, format!("{:?}", a.kind)).cmp(&(&b.file, b.line, format!("{:?}", b.kind)))
+    });
+    into.unresolved.sort_by(|a, b| {
+        (&a.file, a.line, &a.reason, &a.detail).cmp(&(&b.file, b.line, &b.reason, &b.detail))
+    });
+    into.scoped_aliases.sort_by(|a, b| {
+        (&a.scope_module, &a.alias, &a.original).cmp(&(&b.scope_module, &b.alias, &b.original))
+    });
+    into.reexports.sort_by(|a, b| {
+        (&a.exporting_module, &a.exported_name, &a.target).cmp(&(
+            &b.exporting_module,
+            &b.exported_name,
+            &b.target,
+        ))
+    });
+    into.glob_uses.sort_by(|a, b| {
+        (&a.from_module, &a.target, &a.file, a.line).cmp(&(
+            &b.from_module,
+            &b.target,
+            &b.file,
+            b.line,
+        ))
+    });
+}
+
 fn analyze(
     loaded: &Loaded,
     strict: bool,
@@ -249,7 +422,13 @@ fn analyze(
     // Normalize (absolute + lexical `..` resolution) so `rel()` can strip
     // this prefix from the absolute paths cargo metadata reports.
     let workspace_root = architecture_analyzer::normalize_path(&manifest_parent);
-    let mut sources = BTreeMap::new();
+    let mut sources: BTreeMap<String, architecture_analyzer::rust_analysis::SourceAnalysis> =
+        BTreeMap::new();
+    // R4 lane A (member iteration): every member node is analyzed, even when
+    // several members share one lib name. Same-lib analyses merge (extend +
+    // re-sort) instead of last-writer-wins so no member is ever hidden; the
+    // lib-name collision itself is reported as AA-RS-008 by
+    // `rules::check_graph_identity` (fail-closed, never clean).
     for node in graph.nodes.values().filter(|node| node.is_workspace_member) {
         let crate_dir = node
             .manifest_path
@@ -258,7 +437,11 @@ fn analyze(
             .unwrap_or_else(|| workspace_root.clone());
         let analysis = analyze_crate_sources(&node.name, &crate_dir)
             .map_err(|source| format!("source analysis failed: {source}"))?;
-        sources.insert(node.name.clone(), analysis);
+        if let Some(existing) = sources.get_mut(&node.name) {
+            merge_source_analysis(existing, analysis);
+        } else {
+            sources.insert(node.name.clone(), analysis);
+        }
     }
     let input = AnalysisInput {
         contract: &loaded.contract,
@@ -550,19 +733,49 @@ fn cmd_graph(cli: &Cli, format: Format) -> Result<ExitCode, String> {
             }
         }
         Format::Json => {
+            // Explicit `Map` inserts (no `json!` macro) so the CLI's own
+            // sources stay free of macro-expansion gaps the analyzer
+            // reports as AA-RS-008 under `--strict`. Same keys/values as
+            // the previous macro form.
             let edges: Vec<serde_json::Value> = graph
                 .edges
                 .iter()
                 .map(|edge| {
-                    serde_json::json!({
-                        "from": edge.from_crate,
-                        "to": edge.to_package,
-                        "extern_name": edge.to_extern_name,
-                        "kind": format!("{:?}", edge.kind).to_lowercase(),
-                        "optional": edge.optional,
-                        "target_specific": edge.target_specific,
-                        "features": edge.features,
-                    })
+                    let mut map = serde_json::Map::new();
+                    map.insert(
+                        "from".to_string(),
+                        serde_json::Value::String(edge.from_crate.clone()),
+                    );
+                    map.insert(
+                        "to".to_string(),
+                        serde_json::Value::String(edge.to_package.clone()),
+                    );
+                    map.insert(
+                        "extern_name".to_string(),
+                        serde_json::Value::String(edge.to_extern_name.clone()),
+                    );
+                    map.insert(
+                        "kind".to_string(),
+                        serde_json::Value::String(format!("{:?}", edge.kind).to_lowercase()),
+                    );
+                    map.insert(
+                        "optional".to_string(),
+                        serde_json::Value::from(edge.optional),
+                    );
+                    map.insert(
+                        "target_specific".to_string(),
+                        serde_json::Value::from(edge.target_specific),
+                    );
+                    map.insert(
+                        "features".to_string(),
+                        serde_json::Value::Array(
+                            edge.features
+                                .iter()
+                                .map(|feature| serde_json::Value::String(feature.clone()))
+                                .collect(),
+                        ),
+                    );
+                    serde_json::Value::Object(map)
                 })
                 .collect();
             println!("{}", serde_json::to_string_pretty(&edges).unwrap());

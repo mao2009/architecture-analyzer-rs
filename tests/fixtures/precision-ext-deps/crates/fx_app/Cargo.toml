@@ -1,0 +1,21 @@
+[package]
+name = "fx_app"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+fx_lib = { path = "../fx_lib", features = ["power"] }
+fx_shared = { workspace = true }
+fx_derive = { path = "../fx_derive" }
+
+[dev-dependencies]
+fx_dev = { path = "../fx_dev" }
+
+[build-dependencies]
+fx_build = { path = "../fx_build" }
+
+[target.'cfg(unix)'.dependencies]
+fx_target = { path = "../fx_target", optional = true }
+
+[features]
+power-user = ["fx_lib/power"]
