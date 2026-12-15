@@ -59,13 +59,65 @@ jobs:
           rm -f /tmp/aa-probe.sarif
       - name: contract tamper gate (trusted base vs candidate, expects exit 0 when unchanged)
         run: |
-          set +e
-          git fetch origin +refs/heads/main:refs/remotes/origin/main --depth 1
-          git show origin/main:architecture.contract.json > /tmp/aa-trusted.contract.json
-          cargo run -p cargo-architecture -- diff --trusted /tmp/aa-trusted.contract.json --candidate architecture.contract.json --strict
-          code=$?
-          rm -f /tmp/aa-trusted.contract.json
-          test "$code" -eq 0
+          set -euo pipefail
+          TRUSTED_TMP="$(mktemp /tmp/aa-trusted.XXXXXX.contract.json)"
+          cleanup() { rm -f "$TRUSTED_TMP"; }
+          trap cleanup EXIT
+          EVENT="${{ github.event_name }}"
+          REF="${{ github.ref }}"
+          echo "tamper-gate: event=${EVENT} ref=${REF}"
+          BASE_SHA=""
+          if [ "${EVENT}" = "pull_request" ]; then
+            # PR: the protected baseline is the exact base commit the PR
+            # targets. A branch ref would drift mid-run; the event SHA pins it.
+            BASE_SHA="${{ github.event.pull_request.base.sha }}"
+          elif [ "${EVENT}" = "push" ] && [ "${REF}" = "refs/heads/main" ]; then
+            # Push to main: compare against the pre-push HEAD (event before-SHA).
+            # Never fetch post-merge main and self-compare: HEAD would equal the
+            # trusted copy and every weakening would read clean.
+            # First push reports before as all-zeros, and a history rewrite may
+            # report a before-SHA that is no longer reachable: both are
+            # unresolvable and fail closed below, never silent-pass. A first
+            # push therefore needs operator-seeded baseline review, not auto-PASS.
+            BASE_SHA="${{ github.event.before }}"
+          else
+            # Other pushes (feature branches, tags): no PR base SHA and no
+            # protected-branch before-SHA exist. Gate against the protected
+            # branch head instead, pinned to a SHA at fetch time so the
+            # comparison never follows a moving ref. Rebase onto main if the
+            # protected baseline moved ahead of this ref.
+            git fetch origin main --depth 1
+            BASE_SHA="$(git rev-parse FETCH_HEAD)"
+          fi
+          echo "tamper-gate: base=${BASE_SHA}"
+          if [ -z "${BASE_SHA}" ] || [ "${BASE_SHA}" = "0000000000000000000000000000000000000000" ]; then
+            echo "tamper-gate: FAIL: unresolvable trusted base (empty or first-push zero-SHA) for event=${EVENT} ref=${REF}" >&2
+            exit 1
+          fi
+          if ! printf '%s' "${BASE_SHA}" | grep -Eq '^[0-9a-f]{40}$'; then
+            echo "tamper-gate: FAIL: malformed trusted base SHA: ${BASE_SHA}" >&2
+            exit 1
+          fi
+          HEAD_SHA="$(git rev-parse HEAD)"
+          echo "tamper-gate: trusted=${BASE_SHA} candidate=${HEAD_SHA}"
+          if ! git fetch origin "${BASE_SHA}" --depth 1; then
+            echo "tamper-gate: FAIL: cannot fetch trusted base ${BASE_SHA}" >&2
+            exit 1
+          fi
+          if ! git show "${BASE_SHA}:architecture.contract.json" > "${TRUSTED_TMP}"; then
+            echo "tamper-gate: FAIL: trusted base ${BASE_SHA} has no architecture.contract.json" >&2
+            exit 1
+          fi
+          # Reuses the shipped strict diff: unchanged-or-strengthening
+          # (legit redesign) exits 0 and passes; any weakening exits 1 and
+          # fails; unresolvable candidate exits 2 and fails. No new semantics.
+          if cargo run -p cargo-architecture -- diff --trusted "${TRUSTED_TMP}" --candidate architecture.contract.json --strict; then
+            echo "tamper-gate: PASS: candidate matches trusted baseline (unchanged or strengthening only)"
+          else
+            code=$?
+            echo "tamper-gate: FAIL: candidate weakens trusted baseline ${BASE_SHA} (diff exit ${code})" >&2
+            exit 1
+          fi
   msrv:
     runs-on: ubuntu-latest
     steps:
@@ -90,8 +142,13 @@ jobs:
         run: |
           set -e
           export COMPAT_REPO_ROOT=$PWD GRAPH_IDENTITY_REPO_ROOT=$PWD PKGID_REPO_ROOT=$PWD PRECISION_REPO_ROOT=$PWD PRECISION_EXT_REPO_ROOT=$PWD STRICT_SELFCHECK_REPO_ROOT=$PWD STRICT_SELFCHECK_EXT_REPO_ROOT=$PWD
-          # NOTE: strict_selfcheck_ext.rs lands with lane A; extend this list when updating past its merge.
-          for t in compat graph_identity oss_repro oss2_repro pkgid precision precision_ext registry_parity strict_selfcheck; do
+          # Root harness inventory (audited vs tests/*.rs): every root `rustc --test`
+          # suite is REQUIRED here — the virtual workspace root has no owning
+          # package, so `cargo test` cannot discover them. No docs-only suite
+          # exists today (all ten files carry #[test]s and drive the real CLI);
+          # if a docs-only suite is ever added, keep it manual-only with a
+          # justified comment here instead of extending this loop.
+          for t in compat graph_identity oss_repro oss2_repro pkgid precision precision_ext registry_parity strict_selfcheck strict_selfcheck_ext; do
             rustc --edition 2021 --test tests/$t.rs -o /tmp/harness-$t
             /tmp/harness-$t
           done
