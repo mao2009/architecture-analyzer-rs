@@ -105,6 +105,12 @@ cargo build --workspace --release
 
 貢献方法は [CONTRIBUTING.md](CONTRIBUTING.md) を参照。
 
+## 開発支援
+
+本プロジェクトが役に立つと感じた場合、[GitHub Sponsors](https://github.com/sponsors/mao2009) から任意でメンテナンスを支援できます。
+
+支援は完全に任意であり、ライセンス（MIT）の変更、有償機能や支援者限定機能の提供、SLA や対応保証を伴うものではありません。
+
 ## ライセンス
 
 MIT — [LICENSE](LICENSE) を参照。

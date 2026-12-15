@@ -135,6 +135,12 @@ cargo build --workspace --release
 
 Contributions: see [CONTRIBUTING.md](CONTRIBUTING.md).
 
+## Support this project
+
+If you find this project useful, you can support its maintenance via [GitHub Sponsors](https://github.com/sponsors/mao2009).
+
+Sponsorship is entirely optional and changes nothing about the license (MIT), the feature set, or support: there are no paid features, no sponsor-only functionality, and no SLA.
+
 ## License
 
 MIT — see [LICENSE](LICENSE).
