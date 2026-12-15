@@ -45,14 +45,15 @@ jobs:
           test "$code" -eq 2
       - name: sarif refuses a real violation in a temp copy (expects exit 1)
         run: |
-          set +e
           rm -rf /tmp/aa-strict-probe
           cp -r tests/fixtures/clean /tmp/aa-strict-probe
           python3 -c "import json; p='/tmp/aa-strict-probe/architecture.contract.json'; d=json.load(open(p)); d['rules']['deny']=[{'from':'app','to':'core','reason':'CI probe'}]; json.dump(d, open(p,'w'), indent=2)"
+          set +e
           cargo run -p cargo-architecture -- check --manifest-path /tmp/aa-strict-probe/Cargo.toml --contract /tmp/aa-strict-probe/architecture.contract.json --format human
           human=$?
           cargo run -p cargo-architecture -- check --manifest-path /tmp/aa-strict-probe/Cargo.toml --contract /tmp/aa-strict-probe/architecture.contract.json --format sarif > /tmp/aa-probe.sarif
           sarif=$?
+          set -e
           rm -rf /tmp/aa-strict-probe
           test "$human" -eq 1 && test "$sarif" -eq 1
           python3 -c "import json; d=json.load(open('/tmp/aa-probe.sarif')); assert d['version']=='2.1.0'; assert any(r['ruleId']=='AA-RS-001' for r in d['runs'][0]['results']); assert len(d['runs'][0]['tool']['driver']['rules'])==12"
