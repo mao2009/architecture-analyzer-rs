@@ -385,7 +385,7 @@ impl<'a> FileVisitor<'a> {
         }
     }
 
-    /// Record a `#[cfg]` / layout-affecting `#[cfg_attr]` gate (fail-closed)
+    /// Record a `#[cfg]` / gating `#[cfg_attr]` gate (fail-closed)
     /// at the attribute's line. Callers still analyze the gated node as
     /// written (flagged-but-analyzed).
     fn record_cfg_gate(&mut self, attr: &syn::Attribute) {
@@ -429,15 +429,18 @@ fn line_of(span: proc_macro2::Span) -> (u32, u32) {
 }
 
 /// True for a single gating attribute: `#[cfg(..)]` always gates, while
-/// `#[cfg_attr(..)]` only gates when it is layout-affecting (carries a
-/// `path = ..` assignment). A plain `#[cfg_attr(..., derive(..))]` merely
-/// enables helpers and is not gating.
+/// `#[cfg_attr(..)]` gates when it conditionally applies something that
+/// gates: a granted `#[cfg(..)]` (directly or through a nested
+/// `#[cfg_attr(..)]`), a `path = ..` layout override, or an unanalyzable
+/// payload (fail-closed). Benign helpers (`derive`, lint levels, `doc`,
+/// ...) merely enable helpers and are not gating. Conditions are never
+/// evaluated (no cfg engine); the node is still analyzed as written.
 fn is_cfg_gate_attr(attr: &syn::Attribute) -> bool {
     if attr.path().is_ident("cfg") {
         return true;
     }
     if attr.path().is_ident("cfg_attr") {
-        return cfg_attr_has_path_assign(attr);
+        return cfg_attr_is_gate(attr);
     }
     false
 }
@@ -449,50 +452,150 @@ fn has_cfg_gate(attrs: &[syn::Attribute]) -> bool {
     attrs.iter().any(is_cfg_gate_attr)
 }
 
-/// Token-level scan of a token stream for the identifier `path` immediately
-/// followed by an `=` punct (recursing into delimited groups). Substring
-/// matching is wrong here: `my_path = ..` or a string literal containing
-/// `path =` must not count as a layout override.
-fn tokens_have_path_assign(tokens: &proc_macro2::TokenStream) -> bool {
-    let mut iter = tokens.clone().into_iter().peekable();
-    while let Some(token) = iter.next() {
-        match token {
-            proc_macro2::TokenTree::Ident(ident) => {
-                if ident == "path" {
-                    if let Some(proc_macro2::TokenTree::Punct(punct)) = iter.peek() {
-                        if punct.as_char() == '=' {
-                            return true;
-                        }
-                    }
-                }
-            }
-            proc_macro2::TokenTree::Group(group) => {
-                if tokens_have_path_assign(&group.stream()) {
-                    return true;
-                }
-            }
-            proc_macro2::TokenTree::Punct(_) | proc_macro2::TokenTree::Literal(_) => {}
-        }
-    }
-    false
+/// Payload paths provably unable to gate compilation or move layout when
+/// applied conditionally: lint levels, documentation, and inert codegen
+/// hints. `derive` only adds impls. Anything else applied conditionally
+/// is either gating (`cfg`, nested `cfg_attr`, `path`) or unanalyzable
+/// (fail-closed gate).
+fn is_benign_cfg_attr_payload(path: &syn::Path) -> bool {
+    [
+        "allow",
+        "warn",
+        "deny",
+        "forbid",
+        "derive",
+        "doc",
+        "deprecated",
+        "must_use",
+        "inline",
+        "cold",
+        "track_caller",
+    ]
+    .iter()
+    .any(|name| path.is_ident(name))
 }
 
-/// True for `#[cfg_attr(.., path = "..")]` (token-level `path =` detection).
-/// The `cfg_attr` condition itself is not evaluated; a `path =` assignment
-/// inside `cfg_attr` is treated as a non-standard layout override.
+/// Split a `cfg_attr` argument list at top-level commas. Delimited groups
+/// are single `TokenTree`s, so commas inside `(...)` / `[...]` / `{...}`
+/// are preserved. The first segment is the condition (never evaluated: no
+/// cfg engine, no feature/target expansion); the rest are the
+/// conditionally-applied attribute payloads.
+fn split_top_level_commas(tokens: &proc_macro2::TokenStream) -> Vec<proc_macro2::TokenStream> {
+    let mut segments = vec![proc_macro2::TokenStream::new()];
+    for token in tokens.clone() {
+        if let proc_macro2::TokenTree::Punct(punct) = &token {
+            if punct.as_char() == ',' && punct.spacing() == proc_macro2::Spacing::Alone {
+                segments.push(proc_macro2::TokenStream::new());
+                continue;
+            }
+        }
+        segments
+            .last_mut()
+            .expect("segments never empty")
+            .extend([token]);
+    }
+    segments
+}
+
+/// True if one conditionally-applied `cfg_attr` payload gates compilation:
+/// a granted `cfg`, a nested `cfg_attr` that itself gates, a `path = ..`
+/// layout override, or anything unanalyzable (fail-closed). A `path`
+/// buried inside another payload's arguments (`foo(path = ..)`) or inside
+/// a string literal is not layout; only a top-level `path = ..` payload
+/// (directly or through a nested `cfg_attr`) moves the module file.
+fn cfg_attr_payload_gates(payload: &proc_macro2::TokenStream) -> bool {
+    let meta = match syn::parse2::<syn::Meta>(payload.clone()) {
+        Ok(meta) => meta,
+        // Unparseable payload: unanalyzable, stays fail-closed.
+        Err(_) => return true,
+    };
+    match &meta {
+        // Bare `cfg` grants a gate; benign names are inert; anything else
+        // is an unknown conditional attribute (fail-closed).
+        syn::Meta::Path(path) => !is_benign_cfg_attr_payload(path),
+        syn::Meta::List(list) => {
+            if list.path.is_ident("cfg") {
+                return true;
+            }
+            if list.path.is_ident("cfg_attr") {
+                return cfg_attr_tokens_gate(&list.tokens);
+            }
+            !is_benign_cfg_attr_payload(&list.path)
+        }
+        // Only the layout attribute gates here; other `key = value` forms
+        // (`my_path = ..`, `doc = ..`) are inert metadata (F3 attr-spec).
+        syn::Meta::NameValue(named) => named.path.is_ident("path"),
+    }
+}
+
+/// True if any payload of a `cfg_attr` argument list gates compilation.
+/// The condition (first comma segment) is never evaluated.
+fn cfg_attr_tokens_gate(tokens: &proc_macro2::TokenStream) -> bool {
+    let mut segments = split_top_level_commas(tokens);
+    if segments.is_empty() {
+        return false;
+    }
+    segments.remove(0); // condition: not evaluated
+    segments.iter().any(cfg_attr_payload_gates)
+}
+
+/// True if one conditionally-applied `cfg_attr` payload is a layout
+/// override: a top-level `path = ..` assignment, directly or through a
+/// nested `cfg_attr`.
+fn cfg_attr_payload_has_path(payload: &proc_macro2::TokenStream) -> bool {
+    match syn::parse2::<syn::Meta>(payload.clone()) {
+        Ok(syn::Meta::NameValue(named)) => named.path.is_ident("path"),
+        Ok(syn::Meta::List(list)) if list.path.is_ident("cfg_attr") => {
+            cfg_attr_tokens_have_path(&list.tokens)
+        }
+        // Unparseable payloads gate (fail-closed) but are not provably
+        // layout; other payload shapes never move the module file.
+        Ok(_) | Err(_) => false,
+    }
+}
+
+/// True if any payload of a `cfg_attr` argument list is a `path = ..`
+/// layout override (directly or through a nested `cfg_attr`).
+fn cfg_attr_tokens_have_path(tokens: &proc_macro2::TokenStream) -> bool {
+    let mut segments = split_top_level_commas(tokens);
+    if segments.is_empty() {
+        return false;
+    }
+    segments.remove(0); // condition: not evaluated
+    segments.iter().any(cfg_attr_payload_has_path)
+}
+
+/// True for a `#[cfg_attr(..)]` that gates compilation (see
+/// [`cfg_attr_payload_gates`]). `#[cfg_attr]` without an argument list
+/// applies nothing and never gates.
+fn cfg_attr_is_gate(attr: &syn::Attribute) -> bool {
+    if !attr.path().is_ident("cfg_attr") {
+        return false;
+    }
+    match &attr.meta {
+        syn::Meta::List(list) => cfg_attr_tokens_gate(&list.tokens),
+        _ => false,
+    }
+}
+
+/// True for `#[cfg_attr(.., path = "..")]` (structural payload parsing:
+/// a top-level `path = ..` payload, directly or through a nested
+/// `cfg_attr`). The `cfg_attr` condition itself is not evaluated; a
+/// `path =` assignment guarded by it is treated as a non-standard layout
+/// override.
 fn cfg_attr_has_path_assign(attr: &syn::Attribute) -> bool {
     if !attr.path().is_ident("cfg_attr") {
         return false;
     }
     match &attr.meta {
-        syn::Meta::List(list) => tokens_have_path_assign(&list.tokens),
+        syn::Meta::List(list) => cfg_attr_tokens_have_path(&list.tokens),
         _ => false,
     }
 }
 
 /// True for `#[path = ".."]` or `#[cfg_attr(.., path = "..")]` (best-effort).
-/// The `cfg_attr` condition itself is not evaluated; a token-level `path =`
-/// inside `cfg_attr` is treated as a non-standard layout override.
+/// The `cfg_attr` condition itself is not evaluated; a top-level `path =`
+/// payload guarded by it is treated as a non-standard layout override.
 fn has_path_attr(attrs: &[syn::Attribute]) -> bool {
     attrs.iter().any(|attr| {
         if attr.path().is_ident("path") {
@@ -646,7 +749,7 @@ impl<'a> Visit<'_> for FileVisitor<'a> {
     }
 
     fn visit_item(&mut self, node: &syn::Item) {
-        // `#[cfg]` / layout-affecting `#[cfg_attr]` on any item: record the
+        // `#[cfg]` / gating `#[cfg_attr]` on any item: record the
         // gate (fail-closed) but still analyze the item as written (all
         // branches analyzed).
         if let Some(attr) = item_attrs(node).iter().find(|attr| is_cfg_gate_attr(attr)) {
@@ -2286,8 +2389,8 @@ mod tests {
     }
 
     // F2: a plain `#[cfg_attr(..., derive(..))]` is not gating and must not
-    // emit a cfg-gated marker; only `#[cfg]` and layout-affecting
-    // `#[cfg_attr(..., path = ...)]` flag.
+    // emit a cfg-gated marker; only `#[cfg]` and gating `#[cfg_attr]`
+    // payloads (granted `cfg`, nested `cfg_attr`, `path`, unknown) flag.
     #[test]
     fn plain_cfg_attr_derive_is_not_cfg_gated() {
         let analysis = analyze_snippet(
