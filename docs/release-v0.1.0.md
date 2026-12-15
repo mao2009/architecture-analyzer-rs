@@ -30,7 +30,7 @@ intentionally unassigned); CLI `init` / `check` / `explain` / `graph` /
 | MSRV check | `cargo +1.89 check --workspace --locked` | **passes**. |
 | MSRV test | `cargo +1.89 test --workspace --locked` | **passes: 137 passed / 0 failed** across all suites (25+21+6+11+13+9+7+13+7+4+21, plus 3 empty doc-test targets). |
 | Feature matrix | `grep '^[features]' crates/*/Cargo.toml Cargo.toml` | **no `[features]` tables exist** — there is nothing to matrix; `--all-features` in gates is a proven no-op. |
-| Self-check | `cargo run -p cargo-architecture -- check` (worktree root) | exit **0** (7 × AA-RS-008 warnings on own sources: `cfg`-gated items, unexpanded `serde_json::json!`). `--strict` exits **2** — pre-existing, expected (own sources contain the reported gap classes), not a blocker. |
+| Self-check | `cargo run -p cargo-architecture -- check` (worktree root) | exit **0** (5 × AA-RS-008 warnings on own sources: `#[cfg(test)]` module gates; `serde_json::json!` sites removed in R4-B). `--strict` exits **2** — pre-existing, expected (own sources contain the reported gap classes); excluded from must-gate per Owner ruling A (adopted), documented residual, not a blocker, not baselined. |
 
 ## README / LICENSE / metadata audit (read-only; no files changed)
 

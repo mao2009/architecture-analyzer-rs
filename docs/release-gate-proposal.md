@@ -1,8 +1,9 @@
 # Release-gate proposal (R5.1 lane C, GitHub issue #54)
 
-Proposal only. This document changes no gate: every recommendation below is
-a KEEP/EXCLUDE verdict for the release checklist, and the CI workflows,
-contract, baselines, and engine behavior are untouched by this file.
+Status: **ADOPTED by Owner ruling A for v0.1.0** — row 6 (`Self --strict`
+ exit 0) is excluded from the must-gate list. All other rows stay KEEP.
+ This document itself changes no gate: the CI workflows, contract,
+ baselines, and engine behavior are untouched.
 
 ## Recommendation table
 
@@ -13,7 +14,7 @@ contract, baselines, and engine behavior are untouched by this file.
 | 3 | `cargo test --workspace` (+ `--all-features`) | CI `check` job, green | KEEP |
 | 4 | `cargo build --workspace --release` | CI `check` job, green | KEEP |
 | 5 | Self-check, non-strict (`check` dogfoods own contract, exit 0) | CI `check` job, green; warnings only | KEEP |
-| 6 | **Self `--strict` exit 0** (`check --strict` on this repo) | Red by design: exit 2, exactly 5 `cfg-gated` AA-RS-008 residuals (see below) | **PROPOSE EXCLUDE** |
+| 6 | **Self `--strict` exit 0** (`check --strict` on this repo) | Red by design: exit 2, exactly 5 `cfg-gated` AA-RS-008 residuals (see below) | **EXCLUDED (Owner ruling A adopted)** |
 | 7 | Strict clean fixture exits 0 | CI `strict` job, green | KEEP |
 | 8 | Strict unresolved fixture exits 2 (fail-closed) | CI `strict` job, green | KEEP |
 | 9 | SARIF refuses a real violation (exit 1 + rule descriptors) | CI `strict` job, green | KEEP |
@@ -21,8 +22,8 @@ contract, baselines, and engine behavior are untouched by this file.
 | 11 | MSRV locked (`cargo +1.89 check/test --locked`) | CI `msrv` job, green | KEEP |
 | 12 | Harness `rustc --test` suites (all ten `tests/*.rs`, incl. `strict_selfcheck_ext`) | CI `harness-suites` job; audited 1:1 vs `tests/*.rs` by lane C | KEEP |
 
-Net proposal: **exclude exactly one candidate — self `--strict` exit 0 —
-keep everything else.**
+Net decision: **exclude exactly one candidate — self `--strict` exit 0
+(Owner ruling A adopted) — keep everything else.**
 
 ## Why self `--strict` exit 0 is excluded
 
