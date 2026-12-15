@@ -44,9 +44,11 @@ No item expands scope; triage only.
 
 ## Enforced vs assumed (CI trust boundary)
 
-Enforced: fmt, clippy (`-D warnings`), `cargo test`, release build,
-non-strict self-check, fixture strict exits, SARIF violation refusal,
-harness rustc-script suites, trusted-contract diff gate.
+Enforced (after the R5 lane merges complete; items marked * land with the
+lane indicated): fmt, clippy (`-D warnings`), `cargo test`, release build,
+non-strict self-check, fixture strict exits, SARIF violation refusal (*lane B
+registry-generated descriptors), harness rustc-script suites (*lane C glue),
+trusted-contract diff gate (*lane C glue).
 
 Assumed (not enforced): CODEOWNERS/branch protection prose (files absent;
 in-repo), floating stable toolchain (checker built from candidate tree),
