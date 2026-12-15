@@ -1,0 +1,9 @@
+[package]
+name = "evil_pkg"
+version = "0.1.0"
+edition = "2021"
+
+[lib]
+name = "evil_lib"
+
+[workspace]
