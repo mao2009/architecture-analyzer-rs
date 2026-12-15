@@ -1,0 +1,8 @@
+[package]
+name = "fx_app"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+real_dep = { package = "real_pkg", path = "../real_pkg" }
+evil_alias = { package = "evil_pkg", path = "../../vendor/evil" }
