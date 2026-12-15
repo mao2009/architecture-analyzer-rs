@@ -1,0 +1,10 @@
+{
+  "schema_version": 1,
+  "layers": [{ "name": "app", "crates": ["fx_app"] }],
+  "rules": {
+    "allow": [],
+    "denied_external_crates": ["dup_dep"],
+    "unsafe_policy": { "mode": "deny" }
+  },
+  "unclassified": { "mode": "deny" }
+}

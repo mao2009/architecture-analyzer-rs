@@ -1,0 +1,17 @@
+[package]
+name = "fx_app"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+evil_pkg = { path = "../../vendor/evil" }
+evil_opt = { package = "evil_pkg", path = "../../vendor/evil2", optional = true }
+
+[dev-dependencies]
+evil_pkg = { path = "../../vendor/evil" }
+
+[build-dependencies]
+evil_pkg = { path = "../../vendor/evil" }
+
+[target.'cfg(unix)'.dependencies]
+evil_unix = { package = "evil_pkg", path = "../../vendor/evil2" }
