@@ -57,6 +57,15 @@ jobs:
           test "$human" -eq 1 && test "$sarif" -eq 1
           python3 -c "import json; d=json.load(open('/tmp/aa-probe.sarif')); assert d['version']=='2.1.0'; assert any(r['ruleId']=='AA-RS-001' for r in d['runs'][0]['results']); assert len(d['runs'][0]['tool']['driver']['rules'])==12"
           rm -f /tmp/aa-probe.sarif
+      - name: contract tamper gate (trusted base vs candidate, expects exit 0 when unchanged)
+        run: |
+          set +e
+          git fetch origin +refs/heads/main:refs/remotes/origin/main --depth 1
+          git show origin/main:architecture.contract.json > /tmp/aa-trusted.contract.json
+          cargo run -p cargo-architecture -- diff --trusted /tmp/aa-trusted.contract.json --candidate architecture.contract.json --strict
+          code=$?
+          rm -f /tmp/aa-trusted.contract.json
+          test "$code" -eq 0
   msrv:
     runs-on: ubuntu-latest
     steps:
@@ -69,3 +78,20 @@ jobs:
         run: cargo check --workspace --locked
       - name: test under MSRV (locked)
         run: cargo test --workspace --locked
+  harness-suites:
+    # Root rustc-script suites (virtual workspace root has no owning package,
+    # so cargo test cannot discover them). Each line documents its own
+    # canonical invocation; env vars point at the checkout root.
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: run root harness suites
+        run: |
+          set -e
+          export COMPAT_REPO_ROOT=$PWD GRAPH_IDENTITY_REPO_ROOT=$PWD PKGID_REPO_ROOT=$PWD PRECISION_REPO_ROOT=$PWD PRECISION_EXT_REPO_ROOT=$PWD STRICT_SELFCHECK_REPO_ROOT=$PWD STRICT_SELFCHECK_EXT_REPO_ROOT=$PWD
+          # NOTE: strict_selfcheck_ext.rs lands with lane A; extend this list when updating past its merge.
+          for t in compat graph_identity oss_repro oss2_repro pkgid precision precision_ext registry_parity strict_selfcheck; do
+            rustc --edition 2021 --test tests/$t.rs -o /tmp/harness-$t
+            /tmp/harness-$t
+          done

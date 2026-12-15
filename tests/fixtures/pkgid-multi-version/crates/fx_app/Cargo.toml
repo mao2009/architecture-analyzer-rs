@@ -1,0 +1,8 @@
+[package]
+name = "fx_app"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+dup_a = { package = "dup_dep", path = "../../vendor_a" }
+dup_b = { package = "dup_dep", path = "../../vendor_b" }

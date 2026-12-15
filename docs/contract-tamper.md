@@ -38,8 +38,12 @@ a **candidate** contract (the change under review) and reports any
   added, `allow`/`allowed_external_crates` narrowed, policy upgraded,
   `exceptions` removed. A legitimate redesign that only strengthens is not
   flagged (`tamper-legit-redesign`).
-- **Neutral** (clean): `reason`/`description` text, ordering, whitespace
-  (`tamper-neutral`).
+- **Neutral** (clean): `reason`/`description` text, *intra-layer set*
+  ordering, whitespace (`tamper-neutral`). Intra-layer `crates`/`modules`
+  patterns and `allow`/`deny` entries are compared as unordered sets, so
+  reordering them is cosmetic. **Layer `Vec` order is NOT neutral**: first-
+  match-wins classification depends on it, so any same-membership reorder
+  is reported as needs-review weakening (see R5 appendix below).
 
 ## Trust boundary
 
@@ -114,9 +118,9 @@ pairs) alongside the pre-existing `contract_diff.rs` suite.
 
 Legitimate redesign that only strengthens (`tamper-legit-redesign`) and
 pure string-change churn (`tamper-neutral`: reason/description rewording,
-ordering) stay clean in both modes. String-change vs real weakening is
-decided on enforced sets only: `reason`/`description` text and ordering
-are ignored by construction.
+intra-layer set ordering) stay clean in both modes. String-change vs real
+weakening is decided on enforced sets only: `reason`/`description` text
+and intra-layer set ordering are ignored by construction.
 
 ### Owned by external protection (the diff cannot see these)
 
@@ -143,3 +147,19 @@ Without that external protection, tamper-evidence is advisory only: the
 tool reports weakening it can see, humans plus protected CI own the rest.
 No overclaim is intended -- anything outside the diff's inputs is outside
 its guarantee.
+
+## Appendix: R5 semantics (layer order, widening, structured keys)
+
+- Layer order is first-match-wins (`classify_crate`/`classify_module` take
+  the first matching layer), so any same-membership reorder is reported as
+  needs-review weakening, even for disjoint-looking patterns: glob overlap
+  (e.g. `fx_*` vs `fx_app`) cannot be proven disjoint without an inclusion
+  engine, which is deliberately out of scope.
+- Added layers, added crate/module patterns, and widened scopes are
+  weakening, never unconditional strengthening: a new earlier layer or a
+  broader pattern can capture another layer's subjects. Layer deletion
+  stays weakening as before.
+- `exception_key`/`entry_key` compare structured tuples (rule, package,
+  module, file, line, message-scope) instead of joined strings, so
+  separator collisions and `None` vs `Some("")` cannot silently merge or
+  split entries.

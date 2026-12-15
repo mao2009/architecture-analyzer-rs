@@ -1,0 +1,52 @@
+{
+  "schema_version": 1,
+  "layers": [
+    {
+      "name": "frontend",
+      "crates": [
+        "fx_shared",
+        "fx_front"
+      ]
+    },
+    {
+      "name": "backend",
+      "crates": [
+        "fx_shared",
+        "fx_back"
+      ]
+    }
+  ],
+  "rules": {
+    "allow": [
+      {
+        "from": "frontend",
+        "to": "backend"
+      }
+    ],
+    "deny": [
+      {
+        "from": "backend",
+        "to": "frontend",
+        "reason": "backend must not depend on frontend"
+      }
+    ],
+    "banned_apis": [
+      {
+        "path": "std::env::set_var"
+      }
+    ],
+    "denied_external_crates": [
+      "openssl"
+    ],
+    "allowed_external_crates": [
+      "serde"
+    ],
+    "unsafe_policy": {
+      "mode": "deny"
+    }
+  },
+  "unclassified": {
+    "mode": "deny"
+  },
+  "exceptions": []
+}
