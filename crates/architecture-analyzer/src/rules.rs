@@ -20,7 +20,7 @@ use std::path::Path;
 
 use architecture_contract::{Baseline, BaselineEntry, Contract, Exception};
 
-use crate::cargo_graph::{CrateGraph, DependencyKind};
+use crate::cargo_graph::{CrateGraph, CrateNode, DependencyKind};
 use crate::diagnostic::{sort_diagnostics, Diagnostic, Precision, Severity};
 use crate::rust_analysis::{ModuleDepKind, SourceAnalysis, UnsafeKind};
 
@@ -342,21 +342,57 @@ fn check_external_crates(input: &AnalysisInput<'_>, out: &mut Vec<Diagnostic>) {
         return;
     }
     for edge in &input.graph.edges {
-        // Only external targets (no layer classification) are in scope here.
-        // R5 AA-R5-03: classification uses the resolved lib name so a
-        // package/lib rename does not misread an internal member as external
-        // (or vice versa); denied/allowed lists below still match the
-        // package name (display/contract unchanged).
-        if layer_of_crate(input.contract, &contract_crate_for_edge(input.graph, edge)).is_some() {
-            continue;
-        }
-        if input
+        // R6-01 (issue #52): membership is a property of the resolved
+        // target, never of a bare name. Every node sharing the edge's
+        // package name is one resolution candidate (same name, different
+        // version/source stays distinct here: conflating them would let a
+        // member launder an external or vice versa).
+        let matching: Vec<&CrateNode> = input
             .graph
             .nodes
             .values()
-            .any(|node| node.package_name == edge.to_package && node.is_workspace_member)
-        {
-            continue;
+            .filter(|node| node.package_name == edge.to_package)
+            .collect();
+        if matching.is_empty() {
+            // Declared but absent from resolution: unresolvable identity
+            // (fail-closed AA-RS-008). Lists are still enforced on the
+            // declared package name below (bans are kept; committed
+            // `AA-RS-005` semantics for unknown names are unchanged) — the
+            // AA-RS-008 records that the name alone proves nothing.
+            push_unresolved_edge(
+                input,
+                out,
+                edge,
+                "target package is not present in cargo metadata resolve output",
+            );
+        } else {
+            let member_count = matching
+                .iter()
+                .filter(|node| node.is_workspace_member)
+                .count();
+            if member_count == matching.len() {
+                // Internal edge (every candidate is a member): layer rules
+                // (AA-RS-001/004) own it; external lists never apply.
+                continue;
+            }
+            if member_count > 0 {
+                // Same package name on both sides (member plus external,
+                // different version/source): ambiguous identity. Fail
+                // closed with AA-RS-008, then still enforce the lists on
+                // the external side below (silence would be fail-open).
+                push_unresolved_edge(
+                    input,
+                    out,
+                    edge,
+                    "package name is shared by a workspace member and an external package",
+                );
+            }
+            // Else: external edge (no candidate is a member). Deliberately
+            // no layer classification here, separate from membership: a
+            // same-lib shadow must never read as internal, even when its
+            // lib matches a layer. (The lib-name collision itself is
+            // AA-RS-008 via `check_graph_identity`; layer-pair rules still
+            // see the edge in `check_crate_dependencies`.)
         }
         let denied = rules
             .denied_external_crates
@@ -386,6 +422,47 @@ fn check_external_crates(input: &AnalysisInput<'_>, out: &mut Vec<Diagnostic>) {
         ));
         out.push(diagnostic);
     }
+}
+
+/// Fail-closed AA-RS-008 for an edge whose target identity cannot be pinned
+/// to exactly one side (R6-01, issue #52): unresolvable in resolve output,
+/// or one package name shared by a member and an external. Strict upgrades
+/// to an error (exit 2); exceptions and baselines can never hide
+/// `AA-RS-008`. Display keeps the package spelling; the rename (when any)
+/// is recorded in evidence only.
+fn push_unresolved_edge(
+    input: &AnalysisInput<'_>,
+    out: &mut Vec<Diagnostic>,
+    edge: &crate::cargo_graph::DependencyEdge,
+    detail: &str,
+) {
+    let mut diagnostic = Diagnostic::new(
+        RULE_UNRESOLVED,
+        if input.strict {
+            Severity::Error
+        } else {
+            Severity::Warning
+        },
+        format!(
+            "dependency '{}' of crate '{}' has ambiguous identity ({}); treating it as internal or external by name alone is not proof of conformance",
+            edge.to_package, edge.from_crate, detail,
+        ),
+    );
+    diagnostic.package = Some(edge.from_crate.clone());
+    diagnostic.contract_ref = Some("graph/identity".to_string());
+    diagnostic.evidence = Some(format!(
+        "Cargo.toml dependency '{}' (extern name '{}', kind: {:?}{}) has no unique resolve target",
+        edge.to_package,
+        edge.to_extern_name,
+        edge.kind,
+        if edge.optional { ", optional" } else { "" },
+    ));
+    diagnostic.precision = Some(Precision::Unresolved);
+    diagnostic.hint = Some(
+        "Disambiguate the dependency (unique package name/version per side) so resolution identity is exact."
+            .to_string(),
+    );
+    out.push(diagnostic);
 }
 
 fn check_unsafe(input: &AnalysisInput<'_>, out: &mut Vec<Diagnostic>) {
