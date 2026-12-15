@@ -92,6 +92,37 @@ impl CrateGraph {
             .filter(|edge| edge.from_crate == from)
             .collect()
     }
+
+    /// Resolve a dependency's package name to its lib target name via
+    /// PackageId-aware node identity (R5 AA-R5-03).
+    ///
+    /// `DependencyEdge::to_package` is the Cargo package name (display and
+    /// contract-fill unchanged); layer classification must use the lib
+    /// target name (what `use` paths and `layers[].crates` name). Nodes
+    /// already carry both (`package_name` + lib `name`) with collision-safe
+    /// keys (R4 #22 preserved: members keep the lib key, collided externals
+    /// use `PackageId`, extra members use `lib#package`), so this lookup is
+    /// the PackageId-or-equivalent internal ID: it distinguishes same-lib
+    /// different-package nodes by package name without guessing.
+    ///
+    /// Returns `None` when unknown or ambiguous (no node, or same package
+    /// name maps to distinct libs across versions/sources): callers
+    /// fail-closed by falling back to the package name (treated as external,
+    /// never as clean internal). No gratuitous multi-version errors: same
+    /// package name with one lib (even across versions) resolves normally.
+    pub fn lib_for_package(&self, package_name: &str) -> Option<String> {
+        let mut libs: BTreeSet<&str> = BTreeSet::new();
+        for node in self.nodes.values() {
+            if node.package_name == package_name {
+                libs.insert(node.name.as_str());
+            }
+        }
+        if libs.len() == 1 {
+            libs.iter().next().map(|lib| (*lib).to_string())
+        } else {
+            None
+        }
+    }
 }
 
 pub fn build_crate_graph(manifest_path: &Path) -> Result<CrateGraph, CargoGraphError> {

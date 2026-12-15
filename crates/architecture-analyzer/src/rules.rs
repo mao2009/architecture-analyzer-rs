@@ -115,6 +115,24 @@ fn layer_of_module(contract: &Contract, module: &str) -> Option<String> {
     layer_of_crate(contract, head)
 }
 
+/// Contract name for a crate-graph edge target (R5 AA-R5-03).
+///
+/// Display keeps `to_package` (package name) and `to_extern_name` (rename)
+/// unchanged; layer classification uses the resolved lib target name via
+/// `CrateGraph::lib_for_package` (PackageId-or-equivalent internal ID).
+/// Unknown or ambiguous mappings fall back to the package name (fail-closed:
+/// treated as external, never as clean internal). This fixes renames and
+/// `[lib] name` mismatches (package != lib) without touching display or
+/// contract spellings and without gratuitous multi-version errors.
+fn contract_crate_for_edge(
+    graph: &crate::cargo_graph::CrateGraph,
+    edge: &crate::cargo_graph::DependencyEdge,
+) -> String {
+    graph
+        .lib_for_package(&edge.to_package)
+        .unwrap_or_else(|| edge.to_package.clone())
+}
+
 fn check_crate_dependencies(input: &AnalysisInput<'_>, out: &mut Vec<Diagnostic>) {
     for edge in &input.graph.edges {
         // Dev/build edges are reported but at most as warnings: they still
@@ -123,7 +141,10 @@ fn check_crate_dependencies(input: &AnalysisInput<'_>, out: &mut Vec<Diagnostic>
             Some(layer) => layer,
             None => continue, // handled by AA-RS-004
         };
-        let to_layer = match layer_of_crate(input.contract, &edge.to_package) {
+        // R5 AA-R5-03: classify by resolved lib name (package != lib for
+        // renames / `[lib] name`); display below still uses `to_package`.
+        let contract_to = contract_crate_for_edge(input.graph, edge);
+        let to_layer = match layer_of_crate(input.contract, &contract_to) {
             Some(layer) => layer,
             // External crates are handled by AA-RS-005.
             None => continue,
@@ -322,7 +343,11 @@ fn check_external_crates(input: &AnalysisInput<'_>, out: &mut Vec<Diagnostic>) {
     }
     for edge in &input.graph.edges {
         // Only external targets (no layer classification) are in scope here.
-        if layer_of_crate(input.contract, &edge.to_package).is_some() {
+        // R5 AA-R5-03: classification uses the resolved lib name so a
+        // package/lib rename does not misread an internal member as external
+        // (or vice versa); denied/allowed lists below still match the
+        // package name (display/contract unchanged).
+        if layer_of_crate(input.contract, &contract_crate_for_edge(input.graph, edge)).is_some() {
             continue;
         }
         if input
@@ -671,6 +696,18 @@ fn check_module_cycles(input: &AnalysisInput<'_>, out: &mut Vec<Diagnostic>) {
                 .get(node)
                 .is_some_and(|targets| targets.contains(node))
             {
+                continue;
+            }
+            // R5 #37: a crate-root self-reference (`fx -> fx` via
+            // `pub use fx as alias;`, as in anyhow `pub use anyhow as
+            // format_err;`) never leaves the crate, so there is no module
+            // ordering to break: skip it instead of reporting AA-RS-011.
+            // Narrowly scoped to crate roots (no `::`): submodule
+            // self-loops (`fx::m -> fx::m`, pinned by `precision-cycle`
+            // `selfish`) stay AA-RS-011, multi-node SCCs are untouched, and
+            // SCC machinery is reused (no blanket self-edge deletion, no
+            // AA-RS-011 weakening, unknowns still fail-closed elsewhere).
+            if !node.contains("::") {
                 continue;
             }
         }

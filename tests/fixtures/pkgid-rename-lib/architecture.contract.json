@@ -1,0 +1,13 @@
+{
+  "schema_version": 1,
+  "layers": [
+    { "name": "app", "crates": ["fx_app"] },
+    { "name": "lib", "crates": ["real_lib"] }
+  ],
+  "rules": {
+    "allow": [],
+    "deny": [{ "from": "app", "to": "lib", "reason": "App must stay decoupled in this fixture." }],
+    "unsafe_policy": { "mode": "deny" }
+  },
+  "unclassified": { "mode": "deny" }
+}

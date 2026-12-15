@@ -281,6 +281,15 @@ pub fn analyze_crate_sources(
     // fail-closed: left unresolved with an `ambiguous-alias` marker.
     apply_scoped_aliases(&mut analysis);
 
+    // R5 #36: bare-relative re-export targets (`pub use leaf::Tool;` in
+    // `fx::mid` where `fx::mid::leaf` exists, as in clap_builder
+    // `pub use action::ArgAction;`) are ordinary intra-crate paths, not
+    // external crates. Attribute the exporting crate head when the head is
+    // provably a child module from the discovered file layout; otherwise
+    // leave headless so `check_undeclared_externals` stays fail-closed
+    // (AA-RS-008, no dep guessing, no full type resolution).
+    attribute_bare_reexport_targets(&mut analysis, crate_name, crate_dir);
+
     // Resolve `pub use` re-exports transitively (multi-hop) with a
     // visited-set recursion guard. Resolved origins are ADDED alongside the
     // written path (attribution preserved). Ambiguous targets and cycles
@@ -1342,6 +1351,111 @@ fn apply_scoped_aliases(analysis: &mut SourceAnalysis) {
     // carry the `ambiguous-alias` marker (fail-closed on both sides).
     for edge in &mut analysis.reexports {
         rewrite_scoped(&edge.exporting_module.clone(), &mut edge.target, &resolved);
+    }
+}
+
+/// Attribute bare-relative re-export targets with the exporting crate head
+/// (R5 #36, approved narrow scope: only this function + its call site).
+///
+/// `pub use leaf::Tool;` inside `fx::mid` (as in clap_builder
+/// `pub use action::ArgAction;`) is an ordinary intra-crate path when
+/// `fx::mid::leaf` exists in the discovered file layout: rewrite the target
+/// (and the matching `Use`/`PubUse` dependency plus use-statement evidence)
+/// to `fx::mid::leaf::Tool`. Proof comes only from discovered modules
+/// (`exporting_module::head` or `from_module::head` is a module prefix);
+/// declared externs, special roots (`crate`/`self`/`super`/`std`/`core`/
+/// `alloc`/crate name), ambiguous aliases, and already-UNRESOLVED edges are
+/// never rewritten. Unprovable heads stay headless so
+/// `check_undeclared_externals` remains fail-closed (AA-RS-008, no dep
+/// guessing, no full type resolution).
+fn attribute_bare_reexport_targets(
+    analysis: &mut SourceAnalysis,
+    crate_name: &str,
+    crate_dir: &Path,
+) {
+    let modules: std::collections::BTreeSet<&str> = analysis
+        .modules
+        .iter()
+        .map(|module| module.path.as_str())
+        .collect();
+    let has_prefix = |prefix: &str| {
+        modules
+            .iter()
+            .any(|module| *module == prefix || module.starts_with(&format!("{prefix}::")))
+    };
+    let declared = declared_extern_names(crate_dir);
+    // Same-scope ambiguous aliases stay unresolved (fail-closed): never
+    // attribute a head that is ambiguously aliased in that scope.
+    let mut ambiguous: std::collections::BTreeSet<(String, String)> =
+        std::collections::BTreeSet::new();
+    {
+        let mut by_scope: std::collections::BTreeMap<(String, String), Vec<&str>> =
+            std::collections::BTreeMap::new();
+        for entry in &analysis.scoped_aliases {
+            by_scope
+                .entry((entry.scope_module.clone(), entry.alias.clone()))
+                .or_default()
+                .push(entry.original.as_str());
+        }
+        for (key, mut originals) in by_scope {
+            originals.sort();
+            originals.dedup();
+            if originals.len() > 1 {
+                ambiguous.insert(key);
+            }
+        }
+    }
+    let is_special = |head: &str| {
+        head == crate_name || matches!(head, "crate" | "self" | "super" | "std" | "core" | "alloc")
+    };
+    let should_rewrite = |scope: &str, path: &str| -> bool {
+        let head = path.split("::").next().unwrap_or("");
+        if head.is_empty() {
+            return false;
+        }
+        if is_special(head) || declared.contains(head) {
+            return false;
+        }
+        if ambiguous.contains(&(scope.to_string(), head.to_string())) {
+            return false;
+        }
+        // Already crate-headed (`fx::...`) needs no attribution.
+        if path.starts_with(&format!("{crate_name}::")) {
+            return false;
+        }
+        has_prefix(&format!("{scope}::{head}"))
+    };
+    for edge in &mut analysis.reexports {
+        let scope = edge.exporting_module.clone();
+        let target = edge.target.clone();
+        if should_rewrite(&scope, &target) {
+            edge.target = format!("{scope}::{target}");
+        }
+    }
+    for dep in &mut analysis.module_dependencies {
+        if matches!(dep.kind, ModuleDepKind::ModDeclaration) {
+            continue;
+        }
+        if dep.precision != Precision::Confirmed {
+            continue;
+        }
+        let scope = dep.from_module.clone();
+        let path = dep.to_module.clone();
+        if should_rewrite(&scope, &path) {
+            dep.to_module = format!("{scope}::{path}");
+        }
+    }
+    for usage in &mut analysis.api_usages {
+        // Only use-statement evidence (column 0) mirrors dependencies;
+        // real call/type paths are expression-scope and out of scope.
+        if usage.column != 0 {
+            continue;
+        }
+        let scope = usage.from_module.clone();
+        let path = usage.path.clone();
+        if should_rewrite(&scope, &path) {
+            usage.path = format!("{scope}::{path}");
+        }
     }
 }
 
