@@ -60,7 +60,7 @@ jobs:
       - name: contract tamper gate (trusted base vs candidate, expects exit 0 when unchanged)
         run: |
           set +e
-          git fetch origin main --depth 1
+          git fetch origin +refs/heads/main:refs/remotes/origin/main --depth 1
           git show origin/main:architecture.contract.json > /tmp/aa-trusted.contract.json
           cargo run -p cargo-architecture -- diff --trusted /tmp/aa-trusted.contract.json --candidate architecture.contract.json --strict
           code=$?
