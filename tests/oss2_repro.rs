@@ -167,13 +167,10 @@ fn stage_fixture(name: &str, tag: &str) -> (PathBuf, PathBuf, PathBuf) {
 /// importing through the parent (`use crate::mid::Tool;`) are ordinary
 /// buildable intra-crate paths and must not read as external crates.
 ///
-/// KNOWN BUG (false-positive `undeclared-external` markers, follow-up
-/// issue): currently both lines misfire, so this test FAILS. Kept
-/// `#[ignore]`d so the suite stays green while the repro stays committed
-/// and runnable via `cargo test -- --ignored` (or the `rustc --test`
-/// runner below).
+/// R5 lane C (#36) GREEN: bare-relative re-export targets now get crate-head
+/// attribution when provably internal (`mid::leaf` exists); unresolvable
+/// heads stay AA-RS-008 (fail-closed, no dep guessing).
 #[test]
-#[ignore = "bare-relative re-export targets lose the crate head and misfire as undeclared-external"]
 fn oss2_bare_relative_reexport_is_internal() {
     let (_dir, manifest, contract) = stage_fixture("oss2-repro-bare-reexport", "bare");
     let (code, stdout, _stderr) = run_cli(&manifest, &contract, &[]);
@@ -188,13 +185,10 @@ fn oss2_bare_relative_reexport_is_internal() {
 /// `pub use anyhow as format_err;`) never leaves the crate, so it is not a
 /// module dependency cycle.
 ///
-/// KNOWN BUG (false-positive `AA-RS-011` self-cycle, error severity,
-/// follow-up issue): currently the check exits 1, so this test FAILS. Kept
-/// `#[ignore]`d so the suite stays green while the repro stays committed
-/// and runnable via `cargo test -- --ignored` (or the `rustc --test`
-/// runner below).
+/// R5 lane C (#37) GREEN: crate-root self-references (`fx -> fx`) are skipped
+/// in cycle detection (no ordering problem); submodule self-loops and
+/// multi-module SCCs still report AA-RS-011 (no weakening).
 #[test]
-#[ignore = "self-import alias misfires as AA-RS-011 module cycle (fail-open-looking error)"]
 fn oss2_self_import_is_not_a_module_cycle() {
     let (_dir, manifest, contract) = stage_fixture("oss2-repro-self-import", "selfimport");
     let (code, stdout, _stderr) = run_cli(&manifest, &contract, &[]);
