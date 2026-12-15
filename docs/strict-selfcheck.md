@@ -87,3 +87,85 @@ safety-preserving state: strict exits 0 only when zero gaps remain, and
 closing the `#[cfg(test)]` residuals would require either a blanket
 exclusion (prohibited weakening) or per-site engine work owned by other
 lanes. Do not baseline, allow, or exclude these to force exit 0.
+
+## R5-A investigation (issue #44, AA-R5-05): per-finding analysis
+
+Lane A investigated each of the 5 residuals individually (cfg syntax,
+gated target, whether gated code is analyzed, module/use/API/unsafe/macro
+impact, known-cfg vs complete-analysis). Method: `syn` structural parsing
+of each site plus CLI-level reproduction fixtures
+(`tests/fixtures/strict-cfg-testmod`, `tests/fixtures/strict-cfg-known`)
+driven by `tests/strict_selfcheck_ext.rs` (black-box, `std` only, also
+runnable via `rustc --test`). RED->GREEN: the suite failed before the
+fixtures existed (3 failures) and passes with them (4/4), with no engine
+change — the behavior under test was already correct and is now locked.
+
+| # | Site | cfg syntax | Gated target | Gated code analyzed? | Impact if gated out |
+|---|------|------------|--------------|----------------------|---------------------|
+| 1 | `crates/architecture-analyzer/src/diagnostic.rs:199` | `#[cfg(test)]` (outer attr on item) | `mod tests` unit-test module | Yes — visitor recurses after flagging | test `use` + call/type paths would go unseen |
+| 2 | `crates/architecture-analyzer/src/rules.rs:816` | `#[cfg(test)]` (outer attr on item) | `mod tests` unit-test module | Yes — same flagged-but-analyzed path | test `use` + call/type paths would go unseen |
+| 3 | `crates/architecture-analyzer/src/rust_analysis.rs:1952` | `#[cfg(test)]` (outer attr on item) | `mod tests` unit-test module | Yes — includes `use super::*`, temp-dir `std` calls, assertions | test `use` + `std::env`/`std::fs` call paths would go unseen |
+| 4 | `crates/architecture-contract/src/lib.rs:410` | `#[cfg(test)]` (outer attr on item) | `mod tests` unit-test module | Yes — same flagged-but-analyzed path | test `use` + contract-fixture call paths would go unseen |
+| 5 | `crates/architecture-contract/src/lib.rs:687` | `#[cfg(test)]` (outer attr on item) | `mod lane_d_tests` unit-test module | Yes — same flagged-but-analyzed path | lane-D regression call paths would go unseen |
+
+Proven per dimension (fixture `strict-cfg-testmod`, same `#[cfg(test)]`
+shape as all five sites):
+
+- module declarations — a gated `mod extra` with no file on disk is seen
+  (`missing-module-file` naming `fx_testmod::tests::extra`, never silent);
+- `use` edges — a testscope->app deny fires AA-RS-002 on both gated uses
+  (`super::run`, `crate::helper::ping` recorded despite the gate);
+- banned API — AA-RS-003 fires for `std::env::set_var` inside the gate;
+- unsafe — AA-RS-006 fires for the `unsafe` block AND the `unsafe fn`
+  inside the gate;
+- macro — `macro_rules!` definition + invocation inside the gate are
+  flagged `macro-expansion` (never silently expanded-or-ignored);
+- the gate itself emits exactly one `cfg-gated` marker (`#[test]` helpers
+  are not gates); strict exits 2.
+
+Known-cfg vs complete-analysis (fixture `strict-cfg-known`): `test`,
+`target_os`, and `feature` predicates are all engine-known (rustc-defined
+or manifest-declared), yet every gated site stays unresolved — 4 markers,
+strict exit 2. A dedicated test shows the host `rustc --print cfg` has
+`test` unset while the `#[cfg(test)]` gate in the same run stays flagged:
+single-target cfg knowledge is never all-config proof (test profile,
+feature universe, and cross-target builds are unevaluated).
+
+Rejected (prohibited) resolutions, each with the reason it stays rejected:
+
+- blanket `#[cfg(test)]` exclusion — would silence genuinely gated items
+  elsewhere (contract weakening); guarded by the ban-fires-inside-gate test.
+- blanket marker deletion / self-check-only exceptions / baselining to
+  pass — silence instead of analysis; the premise test
+  (`repo_strict_residuals_are_exactly_the_five_cfg_test_gates`) fails on
+  any added, removed, or moved residual instead.
+- evaluating the gate from `cargo metadata` / `Cargo.toml` features /
+  `rustc --print cfg` — single-target info, not all-config proof.
+- resolving `cfg(test)` as "known-off outside test builds" — conflates
+  one profile with all profiles; mutually-exclusive defs must not merge.
+- combinatorial all-target/all-feature evaluation — explicitly prohibited
+  (explosion); private-compiler implementation likewise out of scope.
+- removing `cfg` from test code to pass — mutating sources to silence the
+  check; prohibited.
+
+Related engine audit (no change, verified by probe, not by assumption):
+`syn` folds an inline module's `#![cfg(..)]` inner attributes onto the
+module's outer attributes, so `visit_item` flags them through the existing
+`is_cfg_gate_attr` path — no silent inner-gate position exists for stable
+Rust (`#[cfg]`/`#[cfg_attr]` outer items, `#![cfg]` file tops and inline
+mod bodies are all covered; `cfg_attr` `path =` detection is token-level
+`path`-ident-plus-`=`-punct, never substring matching). No safely
+provable analysis extension remains in lane-A regions; unanalyzable stays
+non-clean.
+
+## Residual (release Blocker, confirmed by R5-A)
+
+After R5-A, `check --strict` on this repo still reports **5 findings**
+(all `cfg-limit`, findings 1–5) and exits **2**. R5-A resolved none of
+the five: every candidate resolution weakens the check (blanket/test-only
+treatment) or reasons from single-target info. Strict exit 0 requires a
+future, safety-preserving per-predicate resolution owned by no current
+lane; until then the residuals are documented here, inventoried in
+`tests/strict_selfcheck.rs`, and pinned by
+`tests/strict_selfcheck_ext.rs::repo_strict_residuals_are_exactly_the_five_cfg_test_gates`.
+Do not baseline, allow, or exclude these to force exit 0.

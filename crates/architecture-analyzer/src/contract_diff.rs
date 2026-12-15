@@ -30,10 +30,13 @@ pub const RULE_CONTRACT_TAMPER: &str = "AA-RS-013";
 ///
 /// - `Weakening`: the candidate enforces strictly less than the trusted
 ///   contract (any single weakening counts, even alongside strengthening;
-///   fail-closed, the gate must fail).
+///   fail-closed, the gate must fail). Layer order changes and
+///   classification-widening additions count here (needs-review).
 /// - `Strengthening`: only stricter changes (new deny/ban, removed allow,
 ///   tightened policy, removed exception).
-/// - `Neutral`: cosmetic only (descriptions, reasons, ordering).
+/// - `Neutral`: cosmetic only (descriptions, reasons, order inside
+///   order-independent sets such as intra-layer patterns or rule lists).
+///   Layer `Vec` order is NOT neutral: classification is first-match-wins.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DiffClass {
     Weakening,
@@ -60,9 +63,11 @@ pub struct BaselineDiff {
 /// Compare a trusted contract against a candidate.
 ///
 /// Purely syntactic and deterministic: set differences over sorted
-/// collections. `reason`/`description` text and ordering are ignored
-/// (neutral). Any weakening detail forces `Weakening`, even when
-/// strengthening details are also present.
+/// collections. `reason`/`description` text and ordering *inside
+/// order-independent sets* (intra-layer patterns, allow/deny/banned lists)
+/// are ignored (neutral). Layer `Vec` order is compared (first-match-wins
+/// classification depends on it). Any weakening detail forces `Weakening`,
+/// even when strengthening details are also present.
 pub fn diff_contracts(trusted: &Contract, candidate: &Contract) -> ContractDiff {
     let mut weakening: Vec<String> = Vec::new();
     let mut strengthening: Vec<String> = Vec::new();
@@ -182,8 +187,10 @@ pub fn diff_baselines(trusted: &Baseline, candidate: &Baseline) -> BaselineDiff 
     let mut weakening: Vec<String> = Vec::new();
     let mut strengthening: Vec<String> = Vec::new();
 
-    let trusted_keys: BTreeSet<String> = trusted.entries.iter().map(entry_key).collect();
-    let candidate_keys: BTreeSet<String> = candidate.entries.iter().map(entry_key).collect();
+    let trusted_keys: BTreeSet<BaselineKey> =
+        trusted.entries.iter().map(BaselineKey::from).collect();
+    let candidate_keys: BTreeSet<BaselineKey> =
+        candidate.entries.iter().map(BaselineKey::from).collect();
 
     for key in candidate_keys.difference(&trusted_keys) {
         weakening.push(format!("baseline entry added (hides findings): {key}"));
@@ -252,16 +259,50 @@ pub fn check_baseline_tamper(
     diagnostics
 }
 
-fn entry_key(entry: &architecture_contract::BaselineEntry) -> String {
-    format!(
-        "{}|{}|{}|{}|{}|{}",
-        entry.rule_id,
-        entry.package.as_deref().unwrap_or_default(),
-        entry.module.as_deref().unwrap_or_default(),
-        entry.file.as_deref().unwrap_or_default(),
-        entry.line.map(|line| line.to_string()).unwrap_or_default(),
-        entry.message.as_deref().unwrap_or_default(),
-    )
+/// Structured comparison key for one baseline entry.
+///
+/// Typed tuple (no string munging): `None` (wildcard) and `Some("")` are
+/// distinct matcher states, and a field value containing a separator can
+/// never collide with the same text split across fields. `Ord` (not `Hash`)
+/// keeps the diff on `BTreeSet` with no new hashing dependency. Display is
+/// the legacy pipe-joined rendering, used only for human-readable detail
+/// strings -- never for comparison.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+struct BaselineKey {
+    rule_id: String,
+    package: Option<String>,
+    module: Option<String>,
+    file: Option<String>,
+    line: Option<u32>,
+    message: Option<String>,
+}
+
+impl From<&architecture_contract::BaselineEntry> for BaselineKey {
+    fn from(entry: &architecture_contract::BaselineEntry) -> Self {
+        Self {
+            rule_id: entry.rule_id.clone(),
+            package: entry.package.clone(),
+            module: entry.module.clone(),
+            file: entry.file.clone(),
+            line: entry.line,
+            message: entry.message.clone(),
+        }
+    }
+}
+
+impl std::fmt::Display for BaselineKey {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "{}|{}|{}|{}|{}|{}",
+            self.rule_id,
+            self.package.as_deref().unwrap_or_default(),
+            self.module.as_deref().unwrap_or_default(),
+            self.file.as_deref().unwrap_or_default(),
+            self.line.map(|line| line.to_string()).unwrap_or_default(),
+            self.message.as_deref().unwrap_or_default(),
+        )
+    }
 }
 
 fn diff_schema_version(trusted: &Contract, candidate: &Contract, weakening: &mut Vec<String>) {
@@ -313,7 +354,7 @@ fn diff_layers(
     trusted: &Contract,
     candidate: &Contract,
     weakening: &mut Vec<String>,
-    strengthening: &mut Vec<String>,
+    _strengthening: &mut Vec<String>,
 ) {
     let trusted_map: BTreeMap<&str, &architecture_contract::Layer> = trusted
         .layers
@@ -332,7 +373,14 @@ fn diff_layers(
     }
     for name in candidate_map.keys() {
         if !trusted_map.contains_key(*name) {
-            strengthening.push(format!("layer '{name}' added (layers)"));
+            // A new layer -- at any position -- can shadow later layers
+            // (first-match-wins) or absorb previously unclassified crates,
+            // so it is needs-review, never unconditional strengthening.
+            // A new *leading* layer with a loose pattern is the sharpest
+            // case: it reclassifies crates that used to land elsewhere.
+            weakening.push(format!(
+                "layer '{name}' added (layers; new layer may shadow later layers or absorb unclassified crates, needs-review)"
+            ));
         }
     }
     for (name, trusted_layer) in &trusted_map {
@@ -349,8 +397,12 @@ fn diff_layers(
             ));
         }
         for pattern in candidate_crates.difference(&trusted_crates) {
-            strengthening.push(format!(
-                "layer '{name}' gained crate pattern '{pattern}' (layers/crates)"
+            // Widening an existing layer's match set can pull crates out of
+            // later layers or out of unclassified: needs-review, never
+            // strengthening. Same-set reorders compare equal as sets, so
+            // they stay neutral (no false positive).
+            weakening.push(format!(
+                "layer '{name}' gained crate pattern '{pattern}' (layers/crates; classification may widen, needs-review)"
             ));
         }
         let trusted_modules: BTreeSet<&str> =
@@ -363,11 +415,51 @@ fn diff_layers(
             ));
         }
         for pattern in candidate_modules.difference(&trusted_modules) {
-            strengthening.push(format!(
-                "layer '{name}' gained module pattern '{pattern}' (layers/modules)"
+            weakening.push(format!(
+                "layer '{name}' gained module pattern '{pattern}' (layers/modules; classification may widen, needs-review)"
             ));
         }
     }
+    diff_layer_order(trusted, candidate, weakening);
+}
+
+/// Layer `Vec` order feeds first-match-wins classification
+/// (`Contract::classify_crate` / `classify_module`), while order inside a
+/// layer's own pattern lists does not (`any` match: an order-independent
+/// set, compared as such above).
+///
+/// Conservative without a glob-inclusion engine: when the same layer set
+/// appears in a different sequence, syntactic overlap safety cannot be
+/// proven (non-identical globs such as `fx_*` vs `fx_app` may still
+/// overlap), so any same-membership reorder is needs-review. Membership
+/// changes (added/removed layers) already report above and skip this check
+/// to avoid double-reporting the same edit.
+fn diff_layer_order(trusted: &Contract, candidate: &Contract, weakening: &mut Vec<String>) {
+    let trusted_order: Vec<&str> = trusted
+        .layers
+        .iter()
+        .map(|layer| layer.name.as_str())
+        .collect();
+    let candidate_order: Vec<&str> = candidate
+        .layers
+        .iter()
+        .map(|layer| layer.name.as_str())
+        .collect();
+    if trusted_order == candidate_order {
+        return;
+    }
+    let mut trusted_sorted = trusted_order.clone();
+    trusted_sorted.sort_unstable();
+    let mut candidate_sorted = candidate_order.clone();
+    candidate_sorted.sort_unstable();
+    if trusted_sorted != candidate_sorted {
+        return;
+    }
+    weakening.push(format!(
+        "layer order changed from [{}] to [{}] (layers/order; first-match classification may shift, needs-review)",
+        trusted_order.join(", "),
+        candidate_order.join(", ")
+    ));
 }
 
 /// Scope of one banned-API path: `None` = all layers (strongest),
@@ -578,18 +670,50 @@ fn diff_one_mode(
     }
 }
 
-fn exception_key(exception: &architecture_contract::Exception) -> String {
-    format!(
-        "{}|{}|{}|{}|{}",
-        exception.rule_id,
-        exception.package.as_deref().unwrap_or_default(),
-        exception.module.as_deref().unwrap_or_default(),
-        exception.file.as_deref().unwrap_or_default(),
-        exception
-            .line
-            .map(|line| line.to_string())
-            .unwrap_or_default(),
-    )
+fn exception_key(exception: &architecture_contract::Exception) -> ExceptionKey {
+    ExceptionKey::from(exception)
+}
+
+/// Structured comparison key for one exception.
+///
+/// Same guarantees as [`BaselineKey`]: `None` vs `Some("")` stay distinct
+/// and separator-bearing values cannot collide across fields. The
+/// justification (`reason`) is intentionally excluded: rewording it changes
+/// no suppression. Display renders the legacy pipe-joined form for detail
+/// strings only.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+struct ExceptionKey {
+    rule_id: String,
+    package: Option<String>,
+    module: Option<String>,
+    file: Option<String>,
+    line: Option<u32>,
+}
+
+impl From<&architecture_contract::Exception> for ExceptionKey {
+    fn from(exception: &architecture_contract::Exception) -> Self {
+        Self {
+            rule_id: exception.rule_id.clone(),
+            package: exception.package.clone(),
+            module: exception.module.clone(),
+            file: exception.file.clone(),
+            line: exception.line,
+        }
+    }
+}
+
+impl std::fmt::Display for ExceptionKey {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "{}|{}|{}|{}|{}",
+            self.rule_id,
+            self.package.as_deref().unwrap_or_default(),
+            self.module.as_deref().unwrap_or_default(),
+            self.file.as_deref().unwrap_or_default(),
+            self.line.map(|line| line.to_string()).unwrap_or_default(),
+        )
+    }
 }
 
 fn diff_exceptions(
@@ -598,9 +722,11 @@ fn diff_exceptions(
     weakening: &mut Vec<String>,
     strengthening: &mut Vec<String>,
 ) {
-    let trusted_set: BTreeSet<String> = trusted.exceptions.iter().map(exception_key).collect();
-    let candidate_set: BTreeSet<String> = candidate.exceptions.iter().map(exception_key).collect();
-    let candidate_by_key: BTreeMap<String, &architecture_contract::Exception> = candidate
+    let trusted_set: BTreeSet<ExceptionKey> =
+        trusted.exceptions.iter().map(exception_key).collect();
+    let candidate_set: BTreeSet<ExceptionKey> =
+        candidate.exceptions.iter().map(exception_key).collect();
+    let candidate_by_key: BTreeMap<ExceptionKey, &architecture_contract::Exception> = candidate
         .exceptions
         .iter()
         .map(|exception| (exception_key(exception), exception))
