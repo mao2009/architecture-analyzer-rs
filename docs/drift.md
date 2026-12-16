@@ -54,7 +54,11 @@ its two layers:
   can exercise an `allow` even though it can never be the source of a crate
   edge. `mod` declarations express containment, not a layer reference, and are
   excluded exactly as AA-RS-002 excludes them. Both ends of a module edge must
-  resolve to a layer to count.
+  resolve to a layer to count. Module edges count regardless of precision and
+  of `cfg` gating, matching AA-RS-002's enforcement: a `Precision::Unresolved`
+  edge (for example an external glob `use`) still counts when both ends
+  classify, and a `cfg`-gated `use` still counts because the gate is reported
+  separately as AA-RS-008, not treated as a reason to drop the edge.
 - Edges whose target is external or unclassified are not layer pairs and
   never satisfy an `allow` (they are covered by AA-RS-004/AA-RS-005).
 - A **redundant self-allow** (`from == to`) is dead: same-layer references

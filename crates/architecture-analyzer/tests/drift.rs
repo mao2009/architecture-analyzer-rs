@@ -449,8 +449,24 @@ fn module_only_allow_without_module_edge_is_dead() {
 #[test]
 fn mod_declaration_does_not_exercise_allow() {
     // `mod` declarations express containment, not a layer reference, the same
-    // exclusion AA-RS-002 applies.
-    let contract = module_contract();
+    // exclusion AA-RS-002 applies. The nested module classifies to `core`, so
+    // without the exclusion the observed pair would be (mcp-test, core) and
+    // the allow would look alive.
+    let contract = contract(
+        r#"{
+            "schema_version": 1,
+            "layers": [
+                {"name": "app", "crates": ["fx_app"]},
+                {"name": "core", "crates": ["fx_core"], "modules": ["fx_app::tests::nested"]},
+                {"name": "mcp-test", "modules": ["fx_app::tests"]}
+            ],
+            "rules": {
+                "allow": [{"from": "mcp-test", "to": "core"}],
+                "unsafe_policy": {"mode": "deny"}
+            },
+            "unclassified": {"mode": "deny"}
+        }"#,
+    );
     let graph = graph_with(vec![]);
     let sources = sources_with(vec![module_dep(
         "fx_app::tests",
@@ -458,19 +474,41 @@ fn mod_declaration_does_not_exercise_allow() {
         ModuleDepKind::ModDeclaration,
     )]);
     let findings = check_with_sources(&contract, &graph, &sources, false);
-    assert!(
-        findings
-            .iter()
-            .any(|diagnostic| diagnostic.rule_id == RULE_DEAD_POLICY),
+    let hits: Vec<_> = findings
+        .iter()
+        .filter(|diagnostic| diagnostic.rule_id == RULE_DEAD_POLICY)
+        .collect();
+    assert_eq!(hits.len(), 1, "{findings:?}");
+    assert_eq!(
+        hits[0].contract_ref.as_deref(),
+        Some("rules/allow: mcp-test -> core"),
         "{findings:?}"
     );
 }
 
 #[test]
 fn use_from_module_outside_layer_does_not_exercise_allow() {
-    // `fx_app::prod` classifies as `app`, not `mcp-test`: a use from there
-    // must not satisfy the `mcp-test -> core` allow.
-    let contract = module_contract();
+    // `fx_app::prod` classifies as `app`, not `mcp-test`. The app -> core
+    // allow is exercised by that production use while mcp-test -> core stays
+    // dead, so source-side module classification is observable both ways.
+    let contract = contract(
+        r#"{
+            "schema_version": 1,
+            "layers": [
+                {"name": "app", "crates": ["fx_app"]},
+                {"name": "core", "crates": ["fx_core"]},
+                {"name": "mcp-test", "modules": ["fx_app::tests", "fx_app::tests::*"]}
+            ],
+            "rules": {
+                "allow": [
+                    {"from": "app", "to": "core"},
+                    {"from": "mcp-test", "to": "core"}
+                ],
+                "unsafe_policy": {"mode": "deny"}
+            },
+            "unclassified": {"mode": "deny"}
+        }"#,
+    );
     let graph = graph_with(vec![]);
     let sources = sources_with(vec![module_dep(
         "fx_app::prod",
@@ -478,10 +516,14 @@ fn use_from_module_outside_layer_does_not_exercise_allow() {
         ModuleDepKind::Use,
     )]);
     let findings = check_with_sources(&contract, &graph, &sources, false);
-    assert!(
-        findings
-            .iter()
-            .any(|diagnostic| diagnostic.rule_id == RULE_DEAD_POLICY),
+    let hits: Vec<_> = findings
+        .iter()
+        .filter(|diagnostic| diagnostic.rule_id == RULE_DEAD_POLICY)
+        .collect();
+    assert_eq!(hits.len(), 1, "{findings:?}");
+    assert_eq!(
+        hits[0].contract_ref.as_deref(),
+        Some("rules/allow: mcp-test -> core"),
         "{findings:?}"
     );
 }
