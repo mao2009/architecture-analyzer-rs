@@ -20,6 +20,8 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use crate::cargo_graph::CrateGraph;
 use crate::diagnostic::{sort_diagnostics, Diagnostic, Severity};
+use crate::rules::layer_of_module;
+use crate::rust_analysis::{ModuleDepKind, SourceAnalysis};
 use architecture_contract::Contract;
 
 /// The contract contradicts itself (allow vs deny, self-deny, external
@@ -37,6 +39,11 @@ pub type DriftDiagnostic = Diagnostic;
 pub struct DriftInput<'a> {
     pub contract: &'a Contract,
     pub graph: &'a CrateGraph,
+    /// Crate lib-name -> source analysis. Module-level `use`/`pub use` edges
+    /// are part of the policy surface AA-RS-002 enforces, so dead-policy
+    /// analysis must observe them too (a modules-only layer can never appear
+    /// as the source of a crate-graph edge).
+    pub sources: &'a BTreeMap<String, SourceAnalysis>,
     pub strict: bool,
 }
 
@@ -220,9 +227,10 @@ fn check_dead_policy(
     }
 }
 
-/// Layer pairs with at least one observed workspace-member crate dependency
-/// edge. Only `Normal`, `Dev`, and `Build` edges declared in member manifests
-/// count: an `allow` exercised even by a dev-dependency is still exercised.
+/// Layer pairs with at least one observed dependency: a workspace-member
+/// crate edge or a module-level `use`/`pub use` edge. Only `Normal`, `Dev`,
+/// and `Build` crate edges declared in member manifests count: an `allow`
+/// exercised even by a dev-dependency is still exercised.
 fn observed_layer_pairs(input: &DriftInput<'_>) -> BTreeSet<(String, String)> {
     // Package name -> lib (node) name, so manifest `to_package` values with
     // kebab-case resolve to the same layer as their `use` paths.
@@ -259,6 +267,25 @@ fn observed_layer_pairs(input: &DriftInput<'_>) -> BTreeSet<(String, String)> {
             continue;
         };
         observed.insert((from_layer, to_layer));
+    }
+    // Module-level edges complete the picture: AA-RS-002 enforces allow/deny
+    // on `use`/`pub use` dependencies, so a permission exercised only through
+    // modules must not read as dead. Both ends are classified with the same
+    // `layer_of_module` logic AA-RS-002 uses, and `mod` declarations are
+    // excluded there too (containment, not a layer reference).
+    for analysis in input.sources.values() {
+        for dep in &analysis.module_dependencies {
+            if dep.kind == ModuleDepKind::ModDeclaration {
+                continue;
+            }
+            let Some(from_layer) = layer_of_module(input.contract, &dep.from_module) else {
+                continue;
+            };
+            let Some(to_layer) = layer_of_module(input.contract, &dep.to_module) else {
+                continue;
+            };
+            observed.insert((from_layer, to_layer));
+        }
     }
     observed
 }

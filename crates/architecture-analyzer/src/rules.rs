@@ -93,6 +93,7 @@ pub fn check(input: &AnalysisInput<'_>) -> Vec<Diagnostic> {
     diagnostics.extend(crate::drift::check_drift(&crate::drift::DriftInput {
         contract: input.contract,
         graph: input.graph,
+        sources: input.sources,
         strict: input.strict,
     }));
     sort_diagnostics(&mut diagnostics);
@@ -105,7 +106,7 @@ fn layer_of_crate(contract: &Contract, crate_name: &str) -> Option<String> {
         .map(|layer| layer.name.clone())
 }
 
-fn layer_of_module(contract: &Contract, module: &str) -> Option<String> {
+pub(crate) fn layer_of_module(contract: &Contract, module: &str) -> Option<String> {
     // A `crate::path` module inherits its crate's layer when the module
     // patterns do not match: split off the head crate name and classify it.
     if let Some(layer) = contract.classify_module(module) {

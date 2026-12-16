@@ -4,10 +4,14 @@
 //! `tests/fixtures/drift-*/`, `docs/drift.md`, and appended cases in
 //! `architecture-contract/tests/schema.rs`.
 //!
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use architecture_analyzer::cargo_graph::{CrateGraph, CrateNode, DependencyEdge, DependencyKind};
-use architecture_analyzer::diagnostic::Severity;
+use architecture_analyzer::diagnostic::{Precision, Severity};
+use architecture_analyzer::rust_analysis::{
+    analyze_crate_sources, ModuleDepKind, ModuleDependency, SourceAnalysis,
+};
 use architecture_contract::Contract;
 
 use architecture_analyzer::drift::{
@@ -78,12 +82,66 @@ fn graph_with(edges: Vec<DependencyEdge>) -> CrateGraph {
 }
 
 fn check(contract: &Contract, graph: &CrateGraph, strict: bool) -> Vec<DriftDiagnostic> {
+    check_with_sources(contract, graph, &BTreeMap::new(), strict)
+}
+
+fn check_with_sources(
+    contract: &Contract,
+    graph: &CrateGraph,
+    sources: &BTreeMap<String, SourceAnalysis>,
+    strict: bool,
+) -> Vec<DriftDiagnostic> {
     let input = DriftInput {
         contract,
         graph,
+        sources,
         strict,
     };
     check_drift(&input)
+}
+
+fn module_dep(from: &str, to: &str, kind: ModuleDepKind) -> ModuleDependency {
+    ModuleDependency {
+        from_module: from.to_string(),
+        to_module: to.to_string(),
+        file: PathBuf::from("src/lib.rs"),
+        line: 1,
+        kind,
+        precision: Precision::Confirmed,
+    }
+}
+
+/// Contract with a modules-only layer (`mcp-test`) that can never be the
+/// source of a crate-graph edge: only module-level `use` edges can exercise
+/// its allow.
+fn module_contract() -> Contract {
+    contract(
+        r#"{
+            "schema_version": 1,
+            "layers": [
+                {"name": "app", "crates": ["fx_app"]},
+                {"name": "core", "crates": ["fx_core"]},
+                {"name": "mcp-test", "modules": ["fx_app::tests", "fx_app::tests::*"]}
+            ],
+            "rules": {
+                "allow": [{"from": "mcp-test", "to": "core"}],
+                "unsafe_policy": {"mode": "deny"}
+            },
+            "unclassified": {"mode": "deny"}
+        }"#,
+    )
+}
+
+fn sources_with(deps: Vec<ModuleDependency>) -> BTreeMap<String, SourceAnalysis> {
+    let mut sources = BTreeMap::new();
+    sources.insert(
+        "fx_app".to_string(),
+        SourceAnalysis {
+            module_dependencies: deps,
+            ..SourceAnalysis::default()
+        },
+    );
+    sources
 }
 
 fn has(contract: &Contract, graph: &CrateGraph, strict: bool, rule: &str) -> bool {
@@ -340,6 +398,137 @@ fn drift_contradiction_fixture_errors() {
             .iter()
             .any(|diagnostic| diagnostic.rule_id == RULE_CONTRADICTION
                 && diagnostic.severity == Severity::Error),
+        "{findings:?}"
+    );
+}
+
+#[test]
+fn module_use_edge_exercises_allow() {
+    // A modules-only layer cannot appear as the source of a crate-graph edge;
+    // its allow is exercised only by a module-level `use` edge.
+    let contract = module_contract();
+    let graph = graph_with(vec![]);
+    let sources = sources_with(vec![module_dep(
+        "fx_app::tests",
+        "fx_core::helper",
+        ModuleDepKind::Use,
+    )]);
+    let findings = check_with_sources(&contract, &graph, &sources, false);
+    assert!(
+        !findings
+            .iter()
+            .any(|diagnostic| diagnostic.rule_id == RULE_DEAD_POLICY),
+        "{findings:?}"
+    );
+}
+
+#[test]
+fn module_only_allow_without_module_edge_is_dead() {
+    // Same contract, no module edge: the allow still rots, and strict mode
+    // still escalates it to an error.
+    let contract = module_contract();
+    let graph = graph_with(vec![]);
+    let sources = BTreeMap::new();
+    let warning = check_with_sources(&contract, &graph, &sources, false);
+    let hits: Vec<_> = warning
+        .iter()
+        .filter(|diagnostic| diagnostic.rule_id == RULE_DEAD_POLICY)
+        .collect();
+    assert_eq!(hits.len(), 1, "{warning:?}");
+    assert_eq!(hits[0].severity, Severity::Warning, "{warning:?}");
+
+    let strict = check_with_sources(&contract, &graph, &sources, true);
+    let hits: Vec<_> = strict
+        .iter()
+        .filter(|diagnostic| diagnostic.rule_id == RULE_DEAD_POLICY)
+        .collect();
+    assert_eq!(hits.len(), 1, "{strict:?}");
+    assert_eq!(hits[0].severity, Severity::Error, "{strict:?}");
+}
+
+#[test]
+fn mod_declaration_does_not_exercise_allow() {
+    // `mod` declarations express containment, not a layer reference, the same
+    // exclusion AA-RS-002 applies.
+    let contract = module_contract();
+    let graph = graph_with(vec![]);
+    let sources = sources_with(vec![module_dep(
+        "fx_app::tests",
+        "fx_app::tests::nested",
+        ModuleDepKind::ModDeclaration,
+    )]);
+    let findings = check_with_sources(&contract, &graph, &sources, false);
+    assert!(
+        findings
+            .iter()
+            .any(|diagnostic| diagnostic.rule_id == RULE_DEAD_POLICY),
+        "{findings:?}"
+    );
+}
+
+#[test]
+fn use_from_module_outside_layer_does_not_exercise_allow() {
+    // `fx_app::prod` classifies as `app`, not `mcp-test`: a use from there
+    // must not satisfy the `mcp-test -> core` allow.
+    let contract = module_contract();
+    let graph = graph_with(vec![]);
+    let sources = sources_with(vec![module_dep(
+        "fx_app::prod",
+        "fx_core::helper",
+        ModuleDepKind::Use,
+    )]);
+    let findings = check_with_sources(&contract, &graph, &sources, false);
+    assert!(
+        findings
+            .iter()
+            .any(|diagnostic| diagnostic.rule_id == RULE_DEAD_POLICY),
+        "{findings:?}"
+    );
+}
+
+#[test]
+fn cfg_test_gated_use_counts_as_observed() {
+    // Policy pin: source analysis records `#[cfg(test)]`-gated `use` edges as
+    // written (the gate stays an AA-RS-008 `cfg-gated` unresolved marker, it
+    // does not drop the edge), so drift treats them as observed. This matches
+    // AA-RS-002, which also checks gated module dependencies.
+    let crate_dir = fixture("strict-cfg-testmod/crates/fx_testmod");
+    let analysis = analyze_crate_sources("fx_testmod", &crate_dir)
+        .expect("strict-cfg-testmod fixture must analyze");
+    assert!(
+        analysis
+            .unresolved
+            .iter()
+            .any(|unresolved| unresolved.reason == "cfg-gated"),
+        "the cfg gate must remain an AA-RS-008 marker: {:?}",
+        analysis.unresolved
+    );
+
+    let mut sources = BTreeMap::new();
+    sources.insert("fx_testmod".to_string(), analysis);
+    let contract = contract(
+        r#"{
+            "schema_version": 1,
+            "layers": [
+                {"name": "app", "crates": ["fx_testmod"]},
+                {"name": "testscope", "modules": ["fx_testmod::tests", "fx_testmod::tests::*"]}
+            ],
+            "rules": {
+                "allow": [{"from": "testscope", "to": "app"}],
+                "unsafe_policy": {"mode": "deny"}
+            },
+            "unclassified": {"mode": "deny"}
+        }"#,
+    );
+    let mut graph = CrateGraph::default();
+    graph
+        .nodes
+        .insert("fx_testmod".to_string(), node("fx_testmod"));
+    let findings = check_with_sources(&contract, &graph, &sources, false);
+    assert!(
+        !findings
+            .iter()
+            .any(|diagnostic| diagnostic.rule_id == RULE_DEAD_POLICY),
         "{findings:?}"
     );
 }
