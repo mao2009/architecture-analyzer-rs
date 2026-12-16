@@ -42,12 +42,23 @@ analysis owns the contradiction, not parsing.
 
 ## AA-RS-010: dead policy
 
-Reported when an `allow` rule never matches an observed workspace-member
-crate dependency edge between its two layers:
+Reported when an `allow` rule never matches an observed dependency edge between
+its two layers:
 
 - The observed layer pairs come from the `cargo_metadata` graph (direct edges
   declared in member manifests; any of `Normal`/`Dev`/`Build` kind counts —
-  an `allow` exercised even by a dev-dependency is still exercised).
+  an `allow` exercised even by a dev-dependency is still exercised) **and**
+  from module-level `use`/`pub use` edges in the analyzed sources. Module
+  edges are classified with the same `layer_of_module` logic AA-RS-002 uses,
+  so a modules-only layer (a layer whose patterns match modules but no crate)
+  can exercise an `allow` even though it can never be the source of a crate
+  edge. `mod` declarations express containment, not a layer reference, and are
+  excluded exactly as AA-RS-002 excludes them. Both ends of a module edge must
+  resolve to a layer to count. Module edges count regardless of precision and
+  of `cfg` gating, matching AA-RS-002's enforcement: a `Precision::Unresolved`
+  edge (for example an external glob `use`) still counts when both ends
+  classify, and a `cfg`-gated `use` still counts because the gate is reported
+  separately as AA-RS-008, not treated as a reason to drop the edge.
 - Edges whose target is external or unclassified are not layer pairs and
   never satisfy an `allow` (they are covered by AA-RS-004/AA-RS-005).
 - A **redundant self-allow** (`from == to`) is dead: same-layer references
@@ -71,7 +82,4 @@ message), so repeated runs over the same workspace are byte-identical.
 
 ## Limitations (not implemented)
 
-- Module-level (`use`) edges are not considered when deciding whether an
-  `allow` is exercised; only crate-level manifest edges are. A permission used
-  solely through a path the manifest graph cannot see would read as dead.
 - `banned_apis` duplicates/overlaps and empty-layer analysis are out of scope.
