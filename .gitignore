@@ -25,3 +25,7 @@ rustc-ice-*.txt
 # Test fixture / example workspaces resolve offline; never commit their lockfiles.
 tests/fixtures/**/Cargo.lock
 examples/**/Cargo.lock
+
+# Python bytecode
+__pycache__/
+*.pyc
