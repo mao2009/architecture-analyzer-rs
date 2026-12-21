@@ -111,7 +111,7 @@ Machine-readable schema: [schemas/architecture-contract.schema.json](schemas/arc
 | AA-RS-012 | Unused exception (dead exception) | warning (error under `--strict`) |
 | AA-RS-013 | Contract tampering (weakened rules) | warning (error under `--strict`) |
 | AA-RS-014 | Process spawn outside the allowed boundary | error (`warn` policy mode: warning) |
-| AA-RS-015 | Unresolved process spawn (dynamic program/unclassified site) | warning (error under `--strict`) |
+| AA-RS-015 | Unresolved process spawn (dynamic program or ambiguous constructor) | warning (error under `--strict`) |
 
 Canonical titles, severities, and descriptions live in
 `crates/architecture-analyzer/src/diagnostic.rs` (`RULE_REGISTRY`); SARIF

@@ -81,6 +81,20 @@ fn unresolved_warns_by_default_but_fails_strict() {
 }
 
 #[test]
+fn unresolved_process_only_is_warning_then_strict_exit_two() {
+    // AA-RS-015 alone: non-strict is a warning (exit 0), strict is an
+    // analysis gap like AA-RS-008 (exit 2, not 1).
+    let (code, stdout, _) = check("process-dynamic-only", &["--format", "human"]);
+    assert_eq!(code, 0, "{stdout}");
+    assert!(stdout.contains("AA-RS-015"), "{stdout}");
+    assert!(!stdout.contains("AA-RS-014"), "{stdout}");
+
+    let (code, stdout, _) = check("process-dynamic-only", &["--format", "human", "--strict"]);
+    assert_eq!(code, 2, "{stdout}");
+    assert!(stdout.contains("AA-RS-015"), "{stdout}");
+}
+
+#[test]
 fn json_output_is_valid_and_sorted() {
     let (code, stdout, _) = check("banned-crate-dep", &["--format", "json"]);
     assert_eq!(code, 1, "{stdout}");

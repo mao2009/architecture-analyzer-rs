@@ -140,6 +140,10 @@ pub struct ProcessSpawn {
     pub line: u32,
     pub column: u32,
     pub program: ProcessProgram,
+    /// True when the constructor's first path segment had multiple process
+    /// origins (`std` and `tokio` `Command` in one scope): the concrete
+    /// `Command` type cannot be pinned and is never guessed.
+    pub ambiguous: bool,
 }
 
 /// Intermediate record: a `.new(...)` call site with its program argument,
@@ -2292,7 +2296,7 @@ fn collect_process_spawns(analysis: &mut SourceAnalysis) {
     // Plain imports (`use std::process::Command;`) bind a bare name without
     // creating an alias. Record leaf -> origin for process-related imports so
     // `Command::new` is resolved exactly like an explicit alias. Ambiguous
-    // bindings are left unresolved (never guessed).
+    // bindings are recorded as unresolved, never guessed.
     let mut bindings: std::collections::BTreeMap<
         (String, String),
         std::collections::BTreeSet<String>,
@@ -2316,23 +2320,60 @@ fn collect_process_spawns(analysis: &mut SourceAnalysis) {
                 .insert(path.to_string());
         }
     }
-    let resolve = |usage: &ApiUsage| -> Option<String> {
+    let resolve = |usage: &ApiUsage| -> ProcessPath {
         let path = normalize_process_path(&usage.path);
         if is_process_command_new(path) {
-            return Some(path.to_string());
+            return ProcessPath::Resolved(path.to_string());
         }
-        let (first, rest) = path.split_once("::").unwrap_or((path, ""));
-        let originals = bindings.get(&(usage.from_module.clone(), first.to_string()))?;
-        if originals.len() != 1 {
-            return None;
-        }
-        let original = originals.iter().next()?;
-        let full = if rest.is_empty() {
-            original.clone()
-        } else {
-            format!("{original}::{rest}")
+        let segments: Vec<&str> = path.split("::").collect();
+        let scope = usage.from_module.as_str();
+        // Anchor `crate`/`self`/`super` to real module paths before looking up
+        // a binding: `super::Command::new` and `crate::p::Command::new` are
+        // ordinary Rust, not a silent skip.
+        let (mut base, mut index) = match segments.first().copied() {
+            Some("crate") => (crate_root(scope).to_string(), 1),
+            Some("self") => (scope.to_string(), 1),
+            Some("super") => {
+                let Some(parent) = parent_module(scope) else {
+                    return ProcessPath::NotProcess;
+                };
+                (parent.to_string(), 1)
+            }
+            _ => (scope.to_string(), 0),
         };
-        is_process_command_new(&full).then_some(full)
+        while index < segments.len() && segments[index] == "super" {
+            let Some(parent) = parent_module(&base) else {
+                return ProcessPath::NotProcess;
+            };
+            base = parent.to_string();
+            index += 1;
+        }
+        for split in index..segments.len() {
+            let module = if split == index {
+                base.clone()
+            } else {
+                format!("{}::{}", base, segments[index..split].join("::"))
+            };
+            let Some(originals) = bindings.get(&(module, segments[split].to_string())) else {
+                continue;
+            };
+            if originals.len() != 1 {
+                return ProcessPath::Ambiguous(path.to_string());
+            }
+            let original = originals.iter().next().expect("one origin");
+            let rest = &segments[split + 1..];
+            let full = if rest.is_empty() {
+                original.clone()
+            } else {
+                format!("{original}::{}", rest.join("::"))
+            };
+            return if is_process_command_new(&full) {
+                ProcessPath::Resolved(full)
+            } else {
+                ProcessPath::NotProcess
+            };
+        }
+        ProcessPath::NotProcess
     };
     let mut seen: std::collections::BTreeSet<(PathBuf, u32, u32)> =
         std::collections::BTreeSet::new();
@@ -2341,8 +2382,10 @@ fn collect_process_spawns(analysis: &mut SourceAnalysis) {
         if !usage.is_call {
             continue;
         }
-        let Some(path) = resolve(usage) else {
-            continue;
+        let (path, ambiguous) = match resolve(usage) {
+            ProcessPath::Resolved(path) => (path, false),
+            ProcessPath::Ambiguous(written) => (written, true),
+            ProcessPath::NotProcess => continue,
         };
         // Re-export resolution can add a second entry at the same location;
         // one spawn site is reported once.
@@ -2364,12 +2407,31 @@ fn collect_process_spawns(analysis: &mut SourceAnalysis) {
             line: usage.line,
             column: usage.column,
             program,
+            ambiguous,
         });
     }
     spawns.sort_by(|a, b| {
         (&a.file, a.line, a.column, &a.path).cmp(&(&b.file, b.line, b.column, &b.path))
     });
     analysis.process_spawns = spawns;
+}
+
+/// Outcome of resolving one call path to a process constructor.
+enum ProcessPath {
+    /// Pinned to `std`/`tokio` `Command::new`.
+    Resolved(String),
+    /// The name is bound to more than one process origin: unresolved.
+    Ambiguous(String),
+    /// Not a process constructor (or no binding for it).
+    NotProcess,
+}
+
+fn crate_root(module: &str) -> &str {
+    module.split("::").next().unwrap_or(module)
+}
+
+fn parent_module(module: &str) -> Option<&str> {
+    module.rsplit_once("::").map(|(parent, _)| parent)
 }
 
 fn path_to_string(path: &syn::Path) -> String {
@@ -2514,14 +2576,60 @@ mod tests {
             ProcessProgram::Static("x".to_string())
         );
 
-        // Two different `Command` origins in one module: ambiguous, so the
-        // path is left unresolved instead of guessing one.
+        // Two different `Command` origins visible in one scope: ambiguous,
+        // so the site is reported unresolved instead of guessed or dropped.
+        // (Function-scoped import shadows the root one; valid Rust.)
         let analysis = analyze_snippet(
             "demo",
             "lib.rs",
-            "use std::process::Command;\nuse tokio::process::Command;\nfn f() { let _ = Command::new(\"x\"); }\n",
+            "use std::process::Command;\nfn f() { use tokio::process::Command; let _ = Command::new(\"x\"); }\n",
         );
-        assert!(analysis.process_spawns.is_empty(), "{analysis:?}");
+        assert_eq!(analysis.process_spawns.len(), 1, "{analysis:?}");
+        assert!(analysis.process_spawns[0].ambiguous, "{analysis:?}");
+        assert_eq!(analysis.process_spawns[0].path, "Command::new");
+        assert_eq!(
+            analysis.process_spawns[0].program,
+            ProcessProgram::Static("x".to_string())
+        );
+    }
+
+    #[test]
+    fn process_command_alias_and_leading_colon_are_resolved() {
+        let analysis = analyze_snippet(
+            "demo",
+            "lib.rs",
+            "fn f() {\n    use std::process::Command as Cmd;\n    let _ = Cmd::new(\"x\");\n    let _ = ::std::process::Command::new(\"y\");\n}\n",
+        );
+        let paths: Vec<&str> = analysis
+            .process_spawns
+            .iter()
+            .map(|spawn| spawn.path.as_str())
+            .collect();
+        assert_eq!(
+            paths,
+            vec!["std::process::Command::new", "std::process::Command::new"],
+            "{analysis:?}"
+        );
+        assert!(analysis.process_spawns.iter().all(|spawn| !spawn.ambiguous));
+    }
+
+    #[test]
+    fn process_command_cross_module_paths_are_resolved() {
+        let analysis = analyze_snippet(
+            "demo",
+            "lib.rs",
+            "use std::process::Command;\nmod inner { fn g() { let _ = super::Command::new(\"x\"); } }\nmod p { use std::process::Command; pub fn h() { let _ = crate::p::Command::new(\"y\"); } }\n",
+        );
+        let paths: Vec<&str> = analysis
+            .process_spawns
+            .iter()
+            .map(|spawn| spawn.path.as_str())
+            .collect();
+        assert_eq!(
+            paths,
+            vec!["std::process::Command::new", "std::process::Command::new"],
+            "{analysis:?}"
+        );
     }
 
     #[test]

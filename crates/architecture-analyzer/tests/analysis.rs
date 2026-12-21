@@ -95,9 +95,10 @@ fn process_boundary_allows_backend_and_flags_violations() {
     };
     let boundary = with_rule("AA-RS-014");
     // fx_app: direct + alias (both static) plus the dynamic site (still a
-    // boundary violation); fx_loose: unclassified site. fx_platform: four
-    // allowed spawn spellings, none flagged.
-    assert_eq!(boundary.len(), 4, "{diagnostics:?}");
+    // boundary violation); fx_ambiguous: ambiguous constructor; fx_loose:
+    // unclassified site. fx_platform: four allowed spawn spellings, none
+    // flagged.
+    assert_eq!(boundary.len(), 5, "{diagnostics:?}");
     assert!(
         boundary
             .iter()
@@ -117,13 +118,32 @@ fn process_boundary_allows_backend_and_flags_violations() {
         "the allowed backend layer must stay clean: {boundary:?}"
     );
     let unresolved = with_rule("AA-RS-015");
-    assert_eq!(unresolved.len(), 1, "{diagnostics:?}");
-    assert_eq!(unresolved[0].package.as_deref(), Some("fx_app"));
-    assert_eq!(unresolved[0].precision, Some(Precision::Unresolved));
+    assert_eq!(unresolved.len(), 2, "{diagnostics:?}");
+    let app_unresolved = unresolved
+        .iter()
+        .find(|diagnostic| diagnostic.package.as_deref() == Some("fx_app"))
+        .expect("dynamic app spawn");
+    assert_eq!(app_unresolved.precision, Some(Precision::Unresolved));
     assert!(
-        unresolved[0].message.contains("dynamic program argument"),
+        app_unresolved.message.contains("dynamic program argument"),
         "dynamic program must be reported, never guessed: {}",
-        unresolved[0].message
+        app_unresolved.message
+    );
+    // Ambiguity is an unresolved outcome, not a discard: the site keeps its
+    // written path and raw program argument.
+    let ambiguous = unresolved
+        .iter()
+        .find(|diagnostic| diagnostic.package.as_deref() == Some("fx_ambiguous"))
+        .unwrap_or_else(|| panic!("ambiguous spawn must be reported: {diagnostics:?}"));
+    assert_eq!(ambiguous.precision, Some(Precision::Unresolved));
+    assert_eq!(
+        ambiguous.reason.as_deref(),
+        Some("ambiguous-process-command")
+    );
+    assert!(
+        ambiguous.message.contains("Command::new"),
+        "{}",
+        ambiguous.message
     );
 }
 

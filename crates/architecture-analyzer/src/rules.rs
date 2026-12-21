@@ -653,7 +653,20 @@ fn check_process_policy(input: &AnalysisInput<'_>, out: &mut Vec<Diagnostic>) {
                 );
                 out.push(diagnostic);
             }
-            if matches!(spawn.program, ProcessProgram::Dynamic) {
+            if matches!(spawn.program, ProcessProgram::Dynamic) || spawn.ambiguous {
+                let (reason, detail, evidence) = if spawn.ambiguous {
+                    (
+                        "ambiguous-process-command",
+                        "its constructor path has multiple process origins; the Command type is not guessed",
+                        "first path segment is bound to more than one std/tokio process origin",
+                    )
+                } else {
+                    (
+                        "dynamic-process-program",
+                        "has a dynamic program argument; the command name is not guessed and the site is not assumed allowed",
+                        "program argument is not a string literal (macro, variable, or call)",
+                    )
+                };
                 let mut diagnostic = Diagnostic::new(
                     RULE_PROCESS_UNRESOLVED,
                     if input.strict {
@@ -661,10 +674,7 @@ fn check_process_policy(input: &AnalysisInput<'_>, out: &mut Vec<Diagnostic>) {
                     } else {
                         Severity::Warning
                     },
-                    format!(
-                        "process spawn '{}' has a dynamic program argument; the command name is not guessed and the site is not assumed allowed",
-                        spawn.path
-                    ),
+                    format!("process spawn '{}' {detail}", spawn.path),
                 );
                 diagnostic.package = Some(crate_name.clone());
                 diagnostic.module = Some(spawn.from_module.clone());
@@ -672,15 +682,12 @@ fn check_process_policy(input: &AnalysisInput<'_>, out: &mut Vec<Diagnostic>) {
                 diagnostic.line = Some(spawn.line);
                 diagnostic.column = Some(spawn.column);
                 diagnostic.contract_ref = Some("rules/process_policy".to_string());
-                diagnostic.evidence = Some(
-                    "program argument is not a string literal (macro, variable, or call)"
-                        .to_string(),
-                );
+                diagnostic.evidence = Some(evidence.to_string());
                 diagnostic.precision = Some(Precision::Unresolved);
-                diagnostic.reason = Some("dynamic-process-program".to_string());
+                diagnostic.reason = Some(reason.to_string());
                 diagnostic.layer = site_layer;
                 diagnostic.hint = Some(
-                    "Use a literal program name or route the invocation through a reviewed, allowed helper."
+                    "Use a literal program name and an unambiguous import, or route the invocation through a reviewed, allowed helper."
                         .to_string(),
                 );
                 out.push(diagnostic);

@@ -720,7 +720,9 @@ fn check_exit_code(diagnostics: &[Diagnostic], strict: bool) -> u8 {
         // Strict-mode analysis gaps are analysis errors (exit 2); plain
         // violations are exit 1.
         let has_gap = diagnostics.iter().any(|diagnostic| {
-            diagnostic.rule_id == rules::RULE_UNRESOLVED && diagnostic.severity == Severity::Error
+            (diagnostic.rule_id == rules::RULE_UNRESOLVED
+                || diagnostic.rule_id == rules::RULE_PROCESS_UNRESOLVED)
+                && diagnostic.severity == Severity::Error
         });
         if has_gap && strict {
             2

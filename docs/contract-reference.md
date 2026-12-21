@@ -86,13 +86,14 @@ analysis at all). It is additive in schema version 1.
   paths. Each spawn site is classified by the layer of its **use-site
   module**.
 - `denied_layers` wins over `allowed_layers`. A layer in neither list is
-  outside the boundary. An **unclassified use site fails closed**: it is
-  never assumed allowed (classify the crate/module into an allowed layer to
-  permit it).
+  outside the boundary. An **unclassified use site fails closed** as
+  `AA-RS-014` (layer `None`): it is never assumed allowed (classify the
+  crate/module into an allowed layer to permit it).
 - `allowed_executables`, when present, must be non-empty and is checked only
   against a **static string literal** program argument. A dynamic or
-  macro-built program name is reported as unresolved (`AA-RS-015`); the
-  command name is never guessed.
+  macro-built program name, or a `Command` import bound to more than one
+  process origin, is reported as unresolved (`AA-RS-015`); the command name
+  and `Command` type are never guessed.
 - `mode`: `deny` (default) reports boundary violations as `AA-RS-014` errors;
   `warn` reports them as warnings. `AA-RS-015` is always an `UNRESOLVED`
   marker (error under `--strict`) and is never suppressible by an exception or

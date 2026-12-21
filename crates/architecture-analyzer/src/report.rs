@@ -551,7 +551,10 @@ fn important_unresolved(diagnostic: &Diagnostic, contract: &Contract) -> bool {
     };
     if matches!(
         reason,
-        "lib-name-collision" | "ambiguous-target-identity" | "dynamic-process-program"
+        "lib-name-collision"
+            | "ambiguous-target-identity"
+            | "dynamic-process-program"
+            | "ambiguous-process-command"
     ) {
         return true;
     }

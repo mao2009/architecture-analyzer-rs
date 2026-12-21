@@ -1,0 +1,13 @@
+{
+  "schema_version": 1,
+  "layers": [{ "name": "platform", "crates": ["fx_dyn"] }],
+  "rules": {
+    "allow": [],
+    "unsafe_policy": { "mode": "deny" },
+    "process_policy": {
+      "allowed_layers": ["platform"],
+      "mode": "deny"
+    }
+  },
+  "unclassified": { "mode": "deny" }
+}
