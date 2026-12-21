@@ -81,6 +81,20 @@ fn unresolved_warns_by_default_but_fails_strict() {
 }
 
 #[test]
+fn unresolved_process_only_is_warning_then_strict_exit_two() {
+    // AA-RS-015 alone: non-strict is a warning (exit 0), strict is an
+    // analysis gap like AA-RS-008 (exit 2, not 1).
+    let (code, stdout, _) = check("process-dynamic-only", &["--format", "human"]);
+    assert_eq!(code, 0, "{stdout}");
+    assert!(stdout.contains("AA-RS-015"), "{stdout}");
+    assert!(!stdout.contains("AA-RS-014"), "{stdout}");
+
+    let (code, stdout, _) = check("process-dynamic-only", &["--format", "human", "--strict"]);
+    assert_eq!(code, 2, "{stdout}");
+    assert!(stdout.contains("AA-RS-015"), "{stdout}");
+}
+
+#[test]
 fn json_output_is_valid_and_sorted() {
     let (code, stdout, _) = check("banned-crate-dep", &["--format", "json"]);
     assert_eq!(code, 1, "{stdout}");
@@ -443,6 +457,8 @@ const R3_EXPECTED_RULE_IDS: &[&str] = &[
     "AA-RS-011",
     "AA-RS-012",
     "AA-RS-013",
+    "AA-RS-014",
+    "AA-RS-015",
 ];
 
 #[test]
@@ -1086,6 +1102,82 @@ fn metrics_out_appends_one_jsonl_record_per_run_and_is_off_by_default() {
     }
     std::fs::remove_dir_all(&workspace).ok();
     std::fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
+fn coverage_baseline_reports_unchanged_new_and_resolved() {
+    let baseline = |name: &str| -> String {
+        fixture("coverage-baseline")
+            .join(name)
+            .to_str()
+            .unwrap()
+            .to_string()
+    };
+
+    // Unchanged: no new counts, the ratchet does not fail.
+    let (code, report) = json_report(
+        "unresolved",
+        &["--coverage-baseline", &baseline("unchanged.json")],
+    );
+    assert_eq!(code, 0, "{report}");
+    assert_eq!(report["coverage_diff"]["regressed"], false);
+    assert!(report["coverage_diff"]["new"]["by_reason"]
+        .as_object()
+        .unwrap()
+        .is_empty());
+
+    // New unresolved: visible in the diff and the ratchet fails even though
+    // the analyzer itself has no error. A baseline can never hide it.
+    let (code, report) = json_report(
+        "unresolved",
+        &["--coverage-baseline", &baseline("new.json")],
+    );
+    assert_eq!(code, 1, "{report}");
+    assert_eq!(report["outcome"], "FAIL");
+    assert_eq!(report["coverage_diff"]["regressed"], true);
+    assert_eq!(
+        report["coverage_diff"]["new"]["by_reason"]["glob-import"],
+        1
+    );
+    assert_eq!(report["coverage_diff"]["new"]["by_layer"]["glob"], 1);
+    // The live coverage is unchanged: the baseline only annotates.
+    assert_eq!(report["coverage"]["unresolved"], 1);
+
+    // Resolved: a stored count above the current one is reported as resolved
+    // and does not fail the ratchet. A full report is accepted as baseline.
+    let (code, report) = json_report(
+        "unresolved",
+        &["--coverage-baseline", &baseline("resolved.json")],
+    );
+    assert_eq!(code, 0, "{report}");
+    assert_eq!(report["coverage_diff"]["regressed"], false);
+    assert_eq!(
+        report["coverage_diff"]["resolved"]["by_reason"]["glob-import"],
+        1
+    );
+    assert_eq!(report["coverage_diff"]["resolved"]["by_layer"]["glob"], 1);
+}
+
+#[test]
+fn coverage_baseline_requires_json_report_and_readable_file() {
+    let baseline = fixture("coverage-baseline")
+        .join("unchanged.json")
+        .to_str()
+        .unwrap()
+        .to_string();
+    let (code, _, stderr) = check("unresolved", &["--coverage-baseline", &baseline]);
+    assert_eq!(code, 2, "{stderr}");
+    assert!(stderr.contains("json-report"), "{stderr}");
+    let (code, _, stderr) = check(
+        "unresolved",
+        &[
+            "--format",
+            "json-report",
+            "--coverage-baseline",
+            "/nonexistent-aa-rs/baseline.json",
+        ],
+    );
+    assert_eq!(code, 2, "{stderr}");
 }
 
 #[test]

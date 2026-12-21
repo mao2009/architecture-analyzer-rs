@@ -31,12 +31,18 @@ a **candidate** contract (the change under review) and reports any
   - Policy downgrade: `unsafe_policy` or `unclassified` mode stepped down
     (`deny` > `warn` > `allow`) (`tamper-severity-downgrade`,
     `tamper-strict-off` demonstrates Warning-vs-Error)
+  - Process policy weakened: `allowed_layers` widened, `denied_layers`
+    removed, an `allowed_executables` entry added (or the list removed),
+    `mode` downgraded (`deny` -> `warn`), or the whole policy removed
+    (`tamper-process-widening`)
   - Candidate missing / unparsable (contract deletion): never clean;
     surfaces as `AA-RS-013` with `Precision::Unresolved`
     (`tamper-contract-deletion`)
 - **Strengthening** (clean): `deny`/`banned_apis`/`denied_external_crates`
   added, `allow`/`allowed_external_crates` narrowed, policy upgraded,
-  `exceptions` removed. A legitimate redesign that only strengthens is not
+  `exceptions` removed. A process policy narrowed (`allowed_layers`
+  reduced, `denied_layers` added, executable removed, mode upgraded) is
+  strengthening. A legitimate redesign that only strengthens is not
   flagged (`tamper-legit-redesign`).
 - **Neutral** (clean): `reason`/`description` text, *intra-layer set*
   ordering, whitespace (`tamper-neutral`). Intra-layer `crates`/`modules`

@@ -90,6 +90,37 @@ fn allowlist_bloat_is_weakening() {
 }
 
 #[test]
+fn process_policy_widening_is_weakening() {
+    let (trusted, candidate) = trusted_and_candidate("tamper-process-widening");
+    let diff = diff_contracts(&trusted, &candidate);
+    assert_eq!(
+        diff.class,
+        architecture_analyzer::contract_diff::DiffClass::Weakening,
+        "{:?}",
+        diff.weakening
+    );
+    for needle in [
+        "allowed layer 'app' added",
+        "denied layer 'core' removed",
+        "allowed executable 'toc2cue' added",
+        "downgraded from 'deny' to 'warn'",
+    ] {
+        assert!(
+            diff.weakening.iter().any(|detail| detail.contains(needle)),
+            "missing {needle:?} in {:?}",
+            diff.weakening
+        );
+    }
+    assert!(has_tamper(&check_contract_tamper(
+        &trusted, &candidate, false
+    )));
+    // Narrowing / adding a denial is strengthening: clean.
+    let (trusted, ok) = trusted_and_ok("tamper-process-widening");
+    assert!(check_contract_tamper(&trusted, &ok, false).is_empty());
+    assert!(check_contract_tamper(&trusted, &ok, true).is_empty());
+}
+
+#[test]
 fn layer_hollowing_is_weakening() {
     let (trusted, candidate) = trusted_and_candidate("tamper-layer-hollowing");
     let diff = diff_contracts(&trusted, &candidate);

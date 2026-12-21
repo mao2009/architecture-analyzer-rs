@@ -1,0 +1,18 @@
+{
+  "schema_version": 1,
+  "layers": [
+    { "name": "platform", "crates": ["fx_platform"] },
+    { "name": "app", "crates": ["fx_app", "fx_ambiguous"] }
+  ],
+  "rules": {
+    "allow": [],
+    "unsafe_policy": { "mode": "deny" },
+    "process_policy": {
+      "allowed_layers": ["platform"],
+      "denied_layers": [],
+      "allowed_executables": ["cdrdao", "toc2cue"],
+      "mode": "deny"
+    }
+  },
+  "unclassified": { "mode": "allow" }
+}

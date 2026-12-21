@@ -7,6 +7,28 @@ human-readable summary, not a machine contract.
 
 ## [Unreleased]
 
+### Issue #67 — analysis coverage visibility and external-process boundary
+
+- `rules.process_policy` (optional, additive in schema v1; absent =
+  disabled): declarative external-process boundary with `allowed_layers`,
+  `denied_layers` (deny wins), optional `allowed_executables`, and
+  `mode` (`deny`/`warn`). Unclassified spawn sites fail closed.
+- `AA-RS-014` process spawn outside the allowed boundary; `AA-RS-015`
+  unresolved process spawn (dynamic/macro program name or unclassifiable
+  site). `AA-RS-015` is never suppressible by an exception or baseline.
+- Detection of `std::process::Command` / `tokio::process::Command`
+  constructions through `Command::new`, plain imports, `use ... as`
+  aliases, and fully-qualified paths. Program names are only reported from
+  string literals; dynamic names are never guessed.
+- Contract validation for the policy; `AA-RS-013` tamper semantics
+  (widening allowed, removing denials, adding executables, downgrading mode
+  = weakening).
+- Coverage attribution expanded with `by_layer`, `by_package`, and
+  `by_module`; `important_unresolved` now covers process-boundary gaps.
+- `check --format json-report --coverage-baseline <file>`: compare coverage
+  against a stored object, report new/resolved counts per reason and layer,
+  and fail the ratchet on any increase (a baseline can never hide one).
+
 ### Issue #68 — common CI execution contract, fail-closed validation, adoption metrics
 
 - `check --format json-report`: additive common result envelope

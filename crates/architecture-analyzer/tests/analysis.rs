@@ -10,7 +10,7 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use architecture_analyzer::cargo_graph::{CrateGraph, DependencyEdge, DependencyKind};
-use architecture_analyzer::diagnostic::{Diagnostic, Severity};
+use architecture_analyzer::diagnostic::{Diagnostic, Precision, Severity};
 use architecture_analyzer::rules::{self, AnalysisInput};
 use architecture_analyzer::rust_analysis::analyze_crate_sources;
 use architecture_contract::Contract;
@@ -22,9 +22,13 @@ fn fixture(name: &str) -> PathBuf {
 }
 
 fn analyze_fixture(name: &str, strict: bool) -> Vec<Diagnostic> {
+    analyze_fixture_with_contract(name, "architecture.contract.json", strict)
+}
+
+fn analyze_fixture_with_contract(name: &str, contract_file: &str, strict: bool) -> Vec<Diagnostic> {
     let root = architecture_analyzer::normalize_path(&fixture(name));
     let manifest = root.join("Cargo.toml");
-    let contract = Contract::from_file(&root.join("architecture.contract.json"))
+    let contract = Contract::from_file(&root.join(contract_file))
         .unwrap_or_else(|error| panic!("fixture {name}: invalid contract: {error}"));
     let graph = architecture_analyzer::cargo_graph::build_crate_graph(&manifest)
         .unwrap_or_else(|error| panic!("fixture {name}: metadata failed: {error}"));
@@ -78,6 +82,84 @@ fn banned_crate_dependency_is_reported() {
     let diagnostics = analyze_fixture("banned-crate-dep", false);
     assert!(has_error(&diagnostics, "AA-RS-001"), "{diagnostics:?}");
     assert!(has_error(&diagnostics, "AA-RS-002"), "{diagnostics:?}");
+}
+
+#[test]
+fn process_boundary_allows_backend_and_flags_violations() {
+    let diagnostics = analyze_fixture("process-boundary", false);
+    let with_rule = |rule: &str| -> Vec<&Diagnostic> {
+        diagnostics
+            .iter()
+            .filter(|diagnostic| diagnostic.rule_id == rule)
+            .collect()
+    };
+    let boundary = with_rule("AA-RS-014");
+    // fx_app: direct + alias (both static) plus the dynamic site (still a
+    // boundary violation); fx_ambiguous: ambiguous constructor; fx_loose:
+    // unclassified site. fx_platform: four allowed spawn spellings, none
+    // flagged.
+    assert_eq!(boundary.len(), 5, "{diagnostics:?}");
+    assert!(
+        boundary
+            .iter()
+            .all(|diagnostic| diagnostic.severity == Severity::Error),
+        "deny mode is an error: {boundary:?}"
+    );
+    assert!(
+        boundary
+            .iter()
+            .any(|diagnostic| diagnostic.package.as_deref() == Some("fx_loose")),
+        "an unclassified spawn site fails closed: {boundary:?}"
+    );
+    assert!(
+        boundary
+            .iter()
+            .all(|diagnostic| diagnostic.package.as_deref() != Some("fx_platform")),
+        "the allowed backend layer must stay clean: {boundary:?}"
+    );
+    let unresolved = with_rule("AA-RS-015");
+    assert_eq!(unresolved.len(), 2, "{diagnostics:?}");
+    let app_unresolved = unresolved
+        .iter()
+        .find(|diagnostic| diagnostic.package.as_deref() == Some("fx_app"))
+        .expect("dynamic app spawn");
+    assert_eq!(app_unresolved.precision, Some(Precision::Unresolved));
+    assert!(
+        app_unresolved.message.contains("dynamic program argument"),
+        "dynamic program must be reported, never guessed: {}",
+        app_unresolved.message
+    );
+    // Ambiguity is an unresolved outcome, not a discard: the site keeps its
+    // written path and raw program argument.
+    let ambiguous = unresolved
+        .iter()
+        .find(|diagnostic| diagnostic.package.as_deref() == Some("fx_ambiguous"))
+        .unwrap_or_else(|| panic!("ambiguous spawn must be reported: {diagnostics:?}"));
+    assert_eq!(ambiguous.precision, Some(Precision::Unresolved));
+    assert_eq!(
+        ambiguous.reason.as_deref(),
+        Some("ambiguous-process-command")
+    );
+    assert!(
+        ambiguous.message.contains("Command::new"),
+        "{}",
+        ambiguous.message
+    );
+}
+
+#[test]
+fn process_policy_disabled_leaves_behavior_unchanged() {
+    let diagnostics = analyze_fixture_with_contract(
+        "process-boundary",
+        "architecture.contract.no-process.json",
+        false,
+    );
+    assert!(
+        diagnostics.iter().all(
+            |diagnostic| diagnostic.rule_id != "AA-RS-014" && diagnostic.rule_id != "AA-RS-015"
+        ),
+        "an absent process_policy disables process analysis: {diagnostics:?}"
+    );
 }
 
 #[test]
@@ -394,6 +476,8 @@ fn exception_never_hides_unresolved_findings() {
         precision: Some(Precision::Unresolved),
         hint: None,
         reason: None,
+        layer: None,
+        obscured_module: None,
     }];
     let exceptions = vec![Exception {
         rule_id: "AA-RS-008".to_string(),
@@ -475,6 +559,8 @@ fn baseline_never_matches_unresolved_findings() {
         precision: Some(Precision::Unresolved),
         hint: None,
         reason: None,
+        layer: None,
+        obscured_module: None,
     };
     let baseline = Baseline {
         version: architecture_contract::BASELINE_VERSION,
@@ -611,6 +697,8 @@ fn baseline_scoped_entries_distinguish_file_and_line() {
         precision: None,
         hint: None,
         reason: None,
+        layer: None,
+        obscured_module: None,
     };
     let baseline = Baseline {
         version: architecture_contract::BASELINE_VERSION,

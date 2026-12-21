@@ -111,6 +111,8 @@ fn known_rule_ids_equal_registry_ids() {
         "AA-RS-011",
         "AA-RS-012",
         "AA-RS-013",
+        "AA-RS-014",
+        "AA-RS-015",
     ]
     .iter()
     .map(|id| id.to_string())
