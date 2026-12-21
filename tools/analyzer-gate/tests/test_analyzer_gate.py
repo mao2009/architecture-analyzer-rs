@@ -261,6 +261,52 @@ class GateTest(unittest.TestCase):
         self.assertEqual(code, 1)
         self.assertIn("result-error", self.reasons(report))
 
+    def test_required_fail_is_rejected(self) -> None:
+        # A required analyzer that actually evaluated and failed must not
+        # read as a gate PASS just because its exit code is consistent.
+        failed = envelope(
+            outcome="FAIL",
+            status={"state": "executed", "result": "fail", "reason": "v"},
+            exit_code=1,
+        )
+        result = self.fake_analyzer("fail", failed, exit_code=1)
+        code, report, _ = self.run_gate([self.analyzer(result)])
+        self.assertEqual(code, 1)
+        self.assertIn("result-fail", self.reasons(report))
+
+    def test_one_fail_among_several_analyzers_fails_the_gate(self) -> None:
+        ok = self.fake_analyzer("ok-multi", envelope())
+        failed = self.fake_analyzer(
+            "fail-multi",
+            envelope(
+                tool={"name": "other-analyzer", "version": "0.1.0"},
+                outcome="FAIL",
+                status={"state": "executed", "result": "fail", "reason": "v"},
+                exit_code=1,
+            ),
+            exit_code=1,
+        )
+        code, report, _ = self.run_gate(
+            [self.analyzer(ok), self.analyzer(failed, id="other-analyzer")]
+        )
+        self.assertEqual(code, 1)
+        self.assertIn("result-fail", self.reasons(report))
+        self.assertEqual(report["analyzers"][0]["reasons"], [])
+        self.assertIn("result-fail", report["analyzers"][1]["reasons"])
+
+    def test_optional_analyzer_fail_is_allowed(self) -> None:
+        # Optional-analyzer policy is unchanged: only a *required* FAIL is a
+        # gate failure.
+        failed = envelope(
+            outcome="FAIL",
+            status={"state": "executed", "result": "fail", "reason": "v"},
+            exit_code=1,
+        )
+        result = self.fake_analyzer("optional-fail", failed, exit_code=1)
+        code, report, _ = self.run_gate([self.analyzer(result, required=False)])
+        self.assertEqual(code, 0, report)
+        self.assertNotIn("result-fail", self.reasons(report))
+
     def test_head_missing(self) -> None:
         result = self.fake_analyzer(
             "head-missing", envelope(head={"requested": None, "resolved": None})

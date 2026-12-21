@@ -879,11 +879,11 @@ fn legacy_json_has_no_reason_field() {
 
 #[test]
 fn json_report_head_evidence_null_never_fabricated() {
+    // An explicit unresolved --head is rejected (exit 2) and still never
+    // fabricates a SHA.
     let (code, report) = json_report("clean", &["--head", "does-not-exist"]);
-    assert_eq!(
-        code, 0,
-        "HEAD evidence must not change the legacy exit code"
-    );
+    assert_eq!(code, 2, "an explicit unresolved --head is rejected");
+    assert_eq!(report["outcome"], "ERROR");
     assert!(report["head"]["requested"].is_null());
     assert!(report["head"]["resolved"].is_null());
     assert!(
@@ -895,7 +895,7 @@ fn json_report_head_evidence_null_never_fabricated() {
         report["status"]
     );
 
-    // Non-git copy: no git metadata, so both fields are null as well.
+    // Non-git copy, default path: no git metadata, both fields null, exit 0.
     let dir = temp_copy_of_fixture("clean", "head-nogit");
     let (code, stdout, _) = check_at(&dir, &["--format", "json-report"]);
     assert_eq!(code, 0);
@@ -1097,4 +1097,212 @@ fn json_report_is_rejected_outside_check() {
         "json-report",
     ]);
     assert_eq!(code, 2, "{stderr}");
+}
+
+// --- PR #69 / Issue #68: explicit `--head` must describe the analyzed tree. ---
+
+fn unique_temp_dir(tag: &str) -> PathBuf {
+    let dir = std::env::temp_dir().join(format!(
+        "aa-rs-{tag}-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+fn write_head_fixture(root: &Path) {
+    std::fs::create_dir_all(root.join("app/src")).unwrap();
+    std::fs::write(
+        root.join("Cargo.toml"),
+        "[workspace]\nmembers = [\"app\"]\n",
+    )
+    .unwrap();
+    std::fs::write(
+        root.join("architecture.contract.json"),
+        r#"{
+  "schema_version": 1,
+  "layers": [{ "name": "app", "crates": ["fx_app"] }],
+  "rules": { "unsafe_policy": { "mode": "warn" } },
+  "unclassified": { "mode": "allow" }
+}
+"#,
+    )
+    .unwrap();
+    std::fs::write(
+        root.join("app/Cargo.toml"),
+        "[package]\nname = \"fx_app\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    )
+    .unwrap();
+    std::fs::write(root.join("app/src/lib.rs"), "pub fn value() -> u32 { 1 }\n").unwrap();
+}
+
+fn git(root: &Path, args: &[&str]) -> String {
+    let output = Command::new("git")
+        .arg("-C")
+        .arg(root)
+        .args([
+            "-c",
+            "user.name=aa-test",
+            "-c",
+            "user.email=aa-test@example.com",
+        ])
+        .args(args)
+        .output()
+        .expect("git runs");
+    assert!(
+        output.status.success(),
+        "git {args:?} failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    String::from_utf8_lossy(&output.stdout).trim().to_string()
+}
+
+fn init_git_workspace(tag: &str) -> PathBuf {
+    let dir = unique_temp_dir(tag);
+    write_head_fixture(&dir);
+    git(&dir, &["init", "-q"]);
+    git(&dir, &["add", "-A"]);
+    git(&dir, &["commit", "-q", "-m", "A"]);
+    dir
+}
+
+#[test]
+fn explicit_head_matching_head_is_accepted() {
+    let dir = init_git_workspace("head-match");
+    let sha = git(&dir, &["rev-parse", "HEAD"]);
+    let (code, stdout, stderr) = check_at(&dir, &["--format", "json-report", "--head", &sha]);
+    assert_eq!(code, 0, "{stdout}{stderr}");
+    let report: serde_json::Value = serde_json::from_str(&stdout).unwrap();
+    assert_eq!(report["head"]["requested"], sha);
+    assert_eq!(report["head"]["resolved"], sha);
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
+fn explicit_head_mismatching_worktree_head_is_rejected() {
+    let dir = init_git_workspace("head-mismatch");
+    let first = git(&dir, &["rev-parse", "HEAD"]);
+    std::fs::write(dir.join("app/src/lib.rs"), "pub fn value() -> u32 { 2 }\n").unwrap();
+    git(&dir, &["add", "-A"]);
+    git(&dir, &["commit", "-q", "-m", "B"]);
+    let second = git(&dir, &["rev-parse", "HEAD"]);
+    git(&dir, &["checkout", "-q", &first]);
+
+    let (code, stdout, stderr) = check_at(&dir, &["--format", "json-report", "--head", &second]);
+    assert_eq!(code, 2, "{stdout}{stderr}");
+    let report: serde_json::Value =
+        serde_json::from_str(&stdout).expect("json-report must emit an ERROR envelope");
+    assert_eq!(report["outcome"], "ERROR");
+    assert!(
+        report["status"]["reason"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("head-mismatch"),
+        "{}",
+        report["status"]
+    );
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
+fn explicit_head_nonexistent_revision_is_rejected() {
+    let dir = init_git_workspace("head-unknown");
+    let (code, stdout, stderr) = check_at(
+        &dir,
+        &["--format", "json-report", "--head", "does-not-exist"],
+    );
+    assert_eq!(code, 2, "{stdout}{stderr}");
+    let report: serde_json::Value = serde_json::from_str(&stdout).unwrap();
+    assert_eq!(report["outcome"], "ERROR");
+    assert!(
+        report["status"]["reason"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("head-unresolved"),
+        "{}",
+        report["status"]
+    );
+
+    // Legacy formats keep empty stdout and exit 2.
+    let (legacy_code, legacy_stdout, _) =
+        check_at(&dir, &["--format", "json", "--head", "does-not-exist"]);
+    assert_eq!(legacy_code, 2);
+    assert!(legacy_stdout.trim().is_empty());
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
+fn explicit_head_rejects_tracked_uncommitted_changes() {
+    let dir = init_git_workspace("head-dirty-tracked");
+    let sha = git(&dir, &["rev-parse", "HEAD"]);
+    std::fs::write(dir.join("app/src/lib.rs"), "pub fn value() -> u32 { 99 }\n").unwrap();
+    let (code, stdout, stderr) = check_at(&dir, &["--format", "json-report", "--head", &sha]);
+    assert_eq!(code, 2, "{stdout}{stderr}");
+    let report: serde_json::Value = serde_json::from_str(&stdout).unwrap();
+    assert_eq!(report["outcome"], "ERROR");
+    assert!(
+        report["status"]["reason"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("head-dirty"),
+        "{}",
+        report["status"]
+    );
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
+fn explicit_head_rejects_untracked_analyzed_files() {
+    let dir = init_git_workspace("head-dirty-untracked");
+    let sha = git(&dir, &["rev-parse", "HEAD"]);
+    std::fs::write(
+        dir.join("app/src/extra.rs"),
+        "pub fn extra() -> u32 { 7 }\n",
+    )
+    .unwrap();
+    let (code, stdout, stderr) = check_at(&dir, &["--format", "json-report", "--head", &sha]);
+    assert_eq!(code, 2, "{stdout}{stderr}");
+    let report: serde_json::Value = serde_json::from_str(&stdout).unwrap();
+    assert_eq!(report["outcome"], "ERROR");
+    assert!(
+        report["status"]["reason"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("extra.rs"),
+        "{}",
+        report["status"]
+    );
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
+fn explicit_head_without_git_fails_closed_and_default_path_is_unchanged() {
+    let dir = unique_temp_dir("head-no-git");
+    write_head_fixture(&dir);
+
+    let (code, stdout, stderr) = check_at(&dir, &["--format", "json-report", "--head", "HEAD"]);
+    assert_eq!(code, 2, "{stdout}{stderr}");
+    let report: serde_json::Value = serde_json::from_str(&stdout).unwrap();
+    assert_eq!(report["outcome"], "ERROR");
+    assert!(
+        report["status"]["reason"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("head-unresolved"),
+        "{}",
+        report["status"]
+    );
+
+    // Default path (no --head) is unchanged: null head evidence, still PASS.
+    let (code, stdout, stderr) = check_at(&dir, &["--format", "json-report"]);
+    assert_eq!(code, 0, "{stdout}{stderr}");
+    let report: serde_json::Value = serde_json::from_str(&stdout).unwrap();
+    assert_eq!(report["outcome"], "PASS");
+    assert!(report["head"]["requested"].is_null());
+    assert!(report["head"]["resolved"].is_null());
+    std::fs::remove_dir_all(&dir).ok();
 }

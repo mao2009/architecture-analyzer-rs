@@ -717,12 +717,110 @@ fn check_exit_code(diagnostics: &[Diagnostic], strict: bool) -> u8 {
 /// `requested` defaults to `HEAD`. On any failure (no git metadata, unknown
 /// revision, malformed output) both `requested` and `resolved` are `null` and
 /// a reason is returned: a SHA is never fabricated.
-fn resolve_head(manifest: &Path, requested: Option<&str>) -> (HeadEvidence, Option<String>) {
-    let rev = requested.unwrap_or("HEAD");
-    let dir = manifest
+fn is_full_lower_hex(value: &str) -> bool {
+    value.len() == 40
+        && value
+            .chars()
+            .all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase())
+}
+
+fn head_dir(manifest: &Path) -> &Path {
+    manifest
         .parent()
         .filter(|parent| !parent.as_os_str().is_empty())
-        .unwrap_or_else(|| Path::new("."));
+        .unwrap_or_else(|| Path::new("."))
+}
+
+/// Run git in `dir`, returning trimmed stdout on success.
+fn git_stdout(dir: &Path, args: &[&str]) -> Result<String, String> {
+    let output = std::process::Command::new("git")
+        .arg("-C")
+        .arg(dir)
+        .args(args)
+        .output()
+        .map_err(|source| {
+            format!(
+                "head-unresolved: cannot run git in {}: {source}",
+                dir.display()
+            )
+        })?;
+    if !output.status.success() {
+        return Err(format!(
+            "head-unresolved: git {:?} failed in {}",
+            args,
+            dir.display()
+        ));
+    }
+    Ok(String::from_utf8_lossy(&output.stdout).trim().to_string())
+}
+
+/// The analyzer only reads Rust sources of workspace members plus manifests
+/// and the contract. Untracked files outside those classes do not change the
+/// analyzed content (e.g. a metrics log or `Cargo.lock`).
+fn would_be_analyzed(path: &Path) -> bool {
+    path.extension().is_some_and(|ext| ext == "rs")
+        || path.file_name().is_some_and(|name| {
+            let name = name.to_string_lossy();
+            name == "Cargo.toml" || name == "architecture.contract.json"
+        })
+}
+
+/// Validate an explicitly requested `--head` revision (AA-R02).
+///
+/// The reported SHA must be the commit the working tree actually is, and the
+/// tree must not carry content the analyzer would read on top of it:
+/// - the revision must resolve;
+/// - it must equal the checked-out `HEAD`;
+/// - tracked modifications and untracked analyzed files are rejected because
+///   the analyzed content is then not the reported commit.
+fn resolve_explicit_head(manifest: &Path, rev: &str) -> Result<HeadEvidence, String> {
+    let dir = head_dir(manifest);
+    let expression = format!("{rev}^{{commit}}");
+    let resolved = git_stdout(dir, &["rev-parse", "--verify", &expression]).map_err(|_| {
+        format!(
+            "head-unresolved: could not resolve '{rev}' in {}",
+            dir.display()
+        )
+    })?;
+    if !is_full_lower_hex(&resolved) {
+        return Err(format!(
+            "head-unresolved: git returned a non-SHA for '{rev}' in {}",
+            dir.display()
+        ));
+    }
+    let worktree = git_stdout(dir, &["rev-parse", "--verify", "HEAD^{commit}"])
+        .map_err(|_| format!("head-unresolved: no git HEAD in {}", dir.display()))?;
+    if resolved != worktree {
+        return Err(format!(
+            "head-mismatch: '{rev}' resolves to {resolved} but the working tree is at {worktree}"
+        ));
+    }
+    let status = git_stdout(dir, &["status", "--porcelain", "--untracked-files=all"])?;
+    for line in status.lines() {
+        if line.starts_with("?? ") {
+            let path = Path::new(line.get(3..).unwrap_or("").trim());
+            if would_be_analyzed(path) {
+                return Err(format!(
+                    "head-dirty: untracked analyzed file '{}' is not part of commit {worktree}",
+                    path.display()
+                ));
+            }
+        } else if !line.trim().is_empty() {
+            return Err(format!(
+                "head-dirty: tracked changes in the working tree; analyzed content is not commit {worktree}"
+            ));
+        }
+    }
+    Ok(HeadEvidence {
+        requested: Some(rev.to_string()),
+        resolved: Some(resolved),
+        base: None,
+    })
+}
+
+fn resolve_head(manifest: &Path, requested: Option<&str>) -> (HeadEvidence, Option<String>) {
+    let rev = requested.unwrap_or("HEAD");
+    let dir = head_dir(manifest);
     let expression = format!("{rev}^{{commit}}");
     let output = std::process::Command::new("git")
         .arg("-C")
@@ -732,11 +830,7 @@ fn resolve_head(manifest: &Path, requested: Option<&str>) -> (HeadEvidence, Opti
     match output {
         Ok(output) if output.status.success() => {
             let sha = String::from_utf8_lossy(&output.stdout).trim().to_string();
-            let is_full_lower_hex = sha.len() == 40
-                && sha
-                    .chars()
-                    .all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase());
-            if is_full_lower_hex {
+            if is_full_lower_hex(&sha) {
                 (
                     HeadEvidence {
                         requested: Some(rev.to_string()),
@@ -793,6 +887,20 @@ fn cmd_check(
             return emit_error_envelope(cli, format, head.as_deref(), &message, duration_ms);
         }
     };
+    // An explicit --head is a claim about the analyzed tree, so validate it
+    // before analyzing: it must resolve, equal the checked-out HEAD, and the
+    // worktree must not carry content the analyzer would read on top of it.
+    // The default (no --head) path keeps its historical behavior.
+    let explicit_head = match head.as_deref() {
+        Some(rev) => match resolve_explicit_head(&loaded.manifest, rev) {
+            Ok(evidence) => Some(evidence),
+            Err(message) => {
+                let duration_ms = started.elapsed().as_millis() as u64;
+                return emit_error_envelope(cli, format, Some(rev), &message, duration_ms);
+            }
+        },
+        None => None,
+    };
     let run = match analyze(&loaded, strict) {
         Ok(run) => run,
         Err(message) => {
@@ -808,12 +916,15 @@ fn cmd_check(
         .any(|diagnostic| diagnostic.severity == Severity::Error);
 
     // HEAD is evidence, not a gate policy: it is only collected when the
-    // caller asked for it (report/metrics) or supplied `--head`. The gate
-    // rejects a null/mismatched head when it requires one.
+    // caller asked for it (report/metrics) or supplied `--head`. An explicit
+    // head was already validated above; the gate also rejects a
+    // null/mismatched head when it requires one.
     let needs_evidence =
         matches!(format, Format::JsonReport) || metrics_out.is_some() || head.is_some();
-    let (head_evidence, head_reason) = if needs_evidence {
-        resolve_head(&loaded.manifest, head.as_deref())
+    let (head_evidence, head_reason) = if let Some(evidence) = explicit_head {
+        (evidence, None)
+    } else if needs_evidence {
+        resolve_head(&loaded.manifest, None)
     } else {
         (HeadEvidence::default(), None)
     };
