@@ -459,6 +459,7 @@ fn push_unresolved_edge(
         if edge.optional { ", optional" } else { "" },
     ));
     diagnostic.precision = Some(Precision::Unresolved);
+    diagnostic.reason = Some("ambiguous-target-identity".to_string());
     diagnostic.hint = Some(
         "Disambiguate the dependency (unique package name/version per side) so resolution identity is exact."
             .to_string(),
@@ -531,6 +532,7 @@ fn check_unresolved(input: &AnalysisInput<'_>, out: &mut Vec<Diagnostic>) {
             } else {
                 Precision::Unresolved
             });
+            diagnostic.reason = Some(item.reason.clone());
             out.push(diagnostic);
         }
     }
@@ -568,6 +570,7 @@ fn check_graph_identity(input: &AnalysisInput<'_>, out: &mut Vec<Diagnostic>) {
             },
         ));
         diagnostic.precision = Some(Precision::Unresolved);
+        diagnostic.reason = Some("lib-name-collision".to_string());
         diagnostic.hint = Some(
             "Rename one lib target (or package) so each workspace member has a unique lib name."
                 .to_string(),

@@ -1,7 +1,7 @@
 //! Strict self-check extension: R5 lane-A investigation (GitHub issue #44,
 //! AA-R5-05) of the five residual `cfg-gated` AA-RS-008 findings.
 //!
-//! The five residuals are all `#[cfg(test)]` unit-test-module gates
+//! The residuals are all `#[cfg(test)]` unit-test-module gates
 //! (`diagnostic.rs`, `rules.rs`, `rust_analysis.rs`, contract `lib.rs`
 //! twice). This suite proves, per finding shape, that:
 //!
@@ -289,12 +289,12 @@ fn single_target_cfg_knowledge_is_not_all_config_proof() {
     );
 }
 
-// --- Repo premise lock: the five residuals are exactly the inventoried
+// --- Repo premise lock: the residuals are exactly the inventoried
 // --- `#[cfg(test)]` gates. If any lane resolves, adds, or moves one, this
 // --- fails and forces re-investigation (never silent).
 
 #[test]
-fn repo_strict_residuals_are_exactly_the_five_cfg_test_gates() {
+fn repo_strict_residuals_are_exactly_the_inventoried_cfg_test_gates() {
     let root = repo_root();
     let output = Command::new(binary())
         .args([
@@ -320,14 +320,16 @@ fn repo_strict_residuals_are_exactly_the_five_cfg_test_gates() {
     );
     let gate_hits = count_occurrences(&stdout, "cfg-gated");
     assert_eq!(
-        gate_hits, 5,
-        "expected exactly the 5 inventoried cfg-gated residuals: {stdout}"
+        gate_hits, 7,
+        "expected exactly the 7 inventoried cfg-gated residuals: {stdout}"
     );
     for file in [
         "crates/architecture-analyzer/src/diagnostic.rs",
         "crates/architecture-analyzer/src/rules.rs",
         "crates/architecture-analyzer/src/rust_analysis.rs",
+        "crates/architecture-analyzer/src/report.rs",
         "crates/architecture-contract/src/lib.rs",
+        "crates/architecture-contract/src/sha256.rs",
     ] {
         assert!(
             stdout.contains(file),

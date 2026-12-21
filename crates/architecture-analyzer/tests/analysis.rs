@@ -393,6 +393,7 @@ fn exception_never_hides_unresolved_findings() {
         evidence: None,
         precision: Some(Precision::Unresolved),
         hint: None,
+        reason: None,
     }];
     let exceptions = vec![Exception {
         rule_id: "AA-RS-008".to_string(),
@@ -473,6 +474,7 @@ fn baseline_never_matches_unresolved_findings() {
         evidence: None,
         precision: Some(Precision::Unresolved),
         hint: None,
+        reason: None,
     };
     let baseline = Baseline {
         version: architecture_contract::BASELINE_VERSION,
@@ -608,6 +610,7 @@ fn baseline_scoped_entries_distinguish_file_and_line() {
         evidence: None,
         precision: None,
         hint: None,
+        reason: None,
     };
     let baseline = Baseline {
         version: architecture_contract::BASELINE_VERSION,

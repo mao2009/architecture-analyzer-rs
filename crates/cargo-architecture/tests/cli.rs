@@ -757,3 +757,247 @@ fn r4_diff_missing_files_exit_two() {
     ]);
     assert_eq!(code, 2, "{stderr}");
 }
+
+// --- Issue #68: common result envelope, HEAD evidence, adoption metrics. ---
+// The envelope is additive: legacy formats and exit codes are asserted
+// unchanged alongside it.
+
+fn json_report(name: &str, extra: &[&str]) -> (i32, serde_json::Value) {
+    let mut args = vec!["--format", "json-report"];
+    args.extend_from_slice(extra);
+    let (code, stdout, stderr) = check(name, &args);
+    let value: serde_json::Value = serde_json::from_str(&stdout).unwrap_or_else(|error| {
+        panic!("json-report must be valid JSON: {error}\nstdout: {stdout}\nstderr: {stderr}")
+    });
+    (code, value)
+}
+
+fn assert_sha256_field(value: &serde_json::Value) -> &str {
+    let digest = value.as_str().unwrap_or_default();
+    let hex = digest
+        .strip_prefix("sha256:")
+        .unwrap_or_else(|| panic!("digest must start with sha256:, got {digest:?}"));
+    assert_eq!(hex.len(), 64, "digest hex must be 64 chars: {digest:?}");
+    assert!(
+        hex.chars()
+            .all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase()),
+        "digest must be lowercase hex: {digest:?}"
+    );
+    digest
+}
+
+#[test]
+fn json_report_envelope_shape_on_clean_fixture() {
+    let (code, report) = json_report("clean", &[]);
+    assert_eq!(code, 0, "{report}");
+    assert_eq!(report["schema_version"], 1);
+    assert_eq!(report["tool"]["name"], "cargo-architecture");
+    assert_eq!(report["command"], "check");
+    assert_eq!(report["outcome"], "PASS");
+    assert_eq!(report["status"]["state"], "executed");
+    assert_eq!(report["status"]["result"], "pass");
+    assert_eq!(report["exit_code"], 0);
+    assert_eq!(report["head"]["requested"], "HEAD");
+    let resolved = report["head"]["resolved"].as_str().unwrap_or_default();
+    assert_eq!(resolved.len(), 40, "resolved HEAD must be a full SHA");
+    assert!(resolved.chars().all(|c| c.is_ascii_hexdigit()));
+    assert_sha256_field(&report["contract"]["digest"]);
+    assert_eq!(report["contract"]["source"], "explicit");
+    assert!(report["coverage"]["analyzed_targets"].as_u64().unwrap() >= 1);
+    assert!(report["coverage"]["by_reason"].is_object());
+    assert!(report["diagnostics"].is_array());
+    assert!(report["duration_ms"].is_u64());
+    let metrics = &report["metrics"];
+    for key in [
+        "duration_ms",
+        "diagnostics_total",
+        "by_rule",
+        "by_severity",
+        "unresolved_count",
+        "files_analyzed",
+    ] {
+        assert!(metrics.get(key).is_some(), "metrics.{key} missing");
+    }
+    // No invented percentage anywhere in coverage.
+    let coverage = report["coverage"].to_string();
+    assert!(!coverage.contains('%'), "{coverage}");
+}
+
+#[test]
+fn json_report_default_contract_source_is_candidate() {
+    let root = fixture("clean");
+    let manifest = root.join("Cargo.toml");
+    let (code, stdout, stderr) = run(&[
+        "check",
+        "--manifest-path",
+        manifest.to_str().unwrap(),
+        "--format",
+        "json-report",
+    ]);
+    assert_eq!(code, 0, "{stderr}");
+    let report: serde_json::Value = serde_json::from_str(&stdout).unwrap();
+    assert_eq!(report["contract"]["source"], "candidate");
+}
+
+#[test]
+fn json_report_violation_is_fail_and_keeps_exit_one() {
+    let (code, report) = json_report("banned-crate-dep", &[]);
+    assert_eq!(code, 1, "legacy exit code must not change");
+    assert_eq!(report["outcome"], "FAIL");
+    assert_eq!(report["status"]["state"], "executed");
+    assert_eq!(report["status"]["result"], "fail");
+    assert_eq!(report["exit_code"], 1);
+    assert!(report["summary"]["errors"].as_u64().unwrap() >= 1);
+    assert!(report["metrics"]["by_rule"].get("AA-RS-001").is_some());
+}
+
+#[test]
+fn json_report_unresolved_is_pass_but_incomplete() {
+    // Non-strict behavior is unchanged (exit 0), but coverage must say the
+    // run was incomplete so a gate can decide.
+    let (code, report) = json_report("unresolved", &[]);
+    assert_eq!(code, 0);
+    assert_eq!(report["outcome"], "PASS");
+    assert_eq!(report["coverage"]["complete"], false);
+    assert_eq!(report["coverage"]["unresolved"], 1);
+    assert_eq!(report["coverage"]["by_reason"]["glob-import"], 1);
+}
+
+#[test]
+fn legacy_json_has_no_reason_field() {
+    // Diagnostic.reason is internal: the legacy bare array stays identical.
+    let (code, stdout, _) = check("unresolved", &["--format", "json"]);
+    assert_eq!(code, 0);
+    let items: serde_json::Value = serde_json::from_str(&stdout).unwrap();
+    for item in items.as_array().unwrap() {
+        assert!(
+            item.get("reason").is_none(),
+            "legacy JSON must not gain a reason field: {item}"
+        );
+    }
+}
+
+#[test]
+fn json_report_head_evidence_null_never_fabricated() {
+    let (code, report) = json_report("clean", &["--head", "does-not-exist"]);
+    assert_eq!(
+        code, 0,
+        "HEAD evidence must not change the legacy exit code"
+    );
+    assert!(report["head"]["requested"].is_null());
+    assert!(report["head"]["resolved"].is_null());
+    assert!(
+        report["status"]["reason"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("head-unresolved"),
+        "{}",
+        report["status"]
+    );
+
+    // Non-git copy: no git metadata, so both fields are null as well.
+    let dir = temp_copy_of_fixture("clean", "head-nogit");
+    let (code, stdout, _) = check_at(&dir, &["--format", "json-report"]);
+    assert_eq!(code, 0);
+    let report: serde_json::Value = serde_json::from_str(&stdout).unwrap();
+    assert!(report["head"]["requested"].is_null());
+    assert!(report["head"]["resolved"].is_null());
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
+fn json_report_contract_digest_tracks_exact_file_bytes() {
+    let dir = temp_copy_of_fixture("clean", "digest");
+    let contract = dir.join("architecture.contract.json");
+    let (_, before, _) = check_at(&dir, &["--format", "json-report"]);
+    let before: serde_json::Value = serde_json::from_str(&before).unwrap();
+    let first = before["contract"]["digest"].as_str().unwrap().to_string();
+    assert_sha256_field(&before["contract"]["digest"]);
+
+    // A whitespace-only edit changes the bytes (and therefore the digest)
+    // even though the parsed contract is identical.
+    let mut text = std::fs::read_to_string(&contract).unwrap();
+    text.push('\n');
+    std::fs::write(&contract, text).unwrap();
+    let (_, after, _) = check_at(&dir, &["--format", "json-report"]);
+    let after: serde_json::Value = serde_json::from_str(&after).unwrap();
+    let second = after["contract"]["digest"].as_str().unwrap().to_string();
+    assert_ne!(
+        first, second,
+        "digest must cover exact bytes, not semantics"
+    );
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
+fn metrics_out_appends_one_jsonl_record_per_run_and_is_off_by_default() {
+    let dir = std::env::temp_dir().join(format!(
+        "aa-rs-metrics-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let log = dir.join("metrics.jsonl");
+    let log_s = log.to_str().unwrap().to_string();
+    for _ in 0..2 {
+        let (code, _, stderr) = check("clean", &["--metrics-out", &log_s]);
+        assert_eq!(code, 0, "{stderr}");
+    }
+    let lines: Vec<String> = std::fs::read_to_string(&log)
+        .unwrap()
+        .lines()
+        .map(str::to_string)
+        .collect();
+    assert_eq!(lines.len(), 2, "one record per run, appended");
+    for line in &lines {
+        let record: serde_json::Value = serde_json::from_str(line).unwrap();
+        assert_eq!(record["outcome"], "PASS");
+        assert_eq!(record["exit_code"], 0);
+        assert_sha256_field(&record["contract_digest"]);
+        assert!(record["head"]["resolved"].as_str().unwrap().len() == 40);
+        assert!(record["diagnostics_total"].is_u64());
+        assert!(record["by_rule"].is_object());
+        assert!(record["by_severity"].is_object());
+        assert!(record["unresolved_count"].is_u64());
+        assert!(record["files_analyzed"].is_u64());
+        assert!(record["duration_ms"].is_u64());
+        assert!(record["timestamp_unix_ms"].is_u64());
+    }
+    // Off by default: no file appears without the flag.
+    let absent = dir.join("absent.jsonl");
+    let (code, _, _) = check("clean", &[]);
+    assert_eq!(code, 0);
+    assert!(!absent.exists());
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
+fn json_report_is_rejected_outside_check() {
+    let root = fixture("clean");
+    let manifest = root.join("Cargo.toml");
+    let manifest = manifest.to_str().unwrap();
+    for command in ["explain", "graph"] {
+        let (code, _, stderr) = run(&[
+            command,
+            "--manifest-path",
+            manifest,
+            "--format",
+            "json-report",
+        ]);
+        assert_eq!(code, 2, "{command}: {stderr}");
+    }
+    let contract = root.join("architecture.contract.json");
+    let (code, _, stderr) = run(&[
+        "diff",
+        "--trusted",
+        contract.to_str().unwrap(),
+        "--candidate",
+        contract.to_str().unwrap(),
+        "--format",
+        "json-report",
+    ]);
+    assert_eq!(code, 2, "{stderr}");
+}

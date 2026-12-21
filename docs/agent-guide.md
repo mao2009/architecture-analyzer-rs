@@ -15,6 +15,8 @@ prove: [limitations.md](limitations.md).
 cargo architecture check                       # exit 0 clean, 1 violations, 2 config/analysis error
 cargo architecture check --format sarif        # same exit codes, SARIF 2.1.0 on stdout
 cargo architecture check --format json         # same exit codes, diagnostic array on stdout
+cargo architecture check --format json-report  # same exit codes, common result envelope (additive)
+cargo architecture check --format json-report --head "$GITHUB_SHA" --metrics-out metrics.jsonl
 cargo architecture check --strict              # unresolved analysis becomes an error (exit 2)
 cargo architecture explain                     # human/JSON summary of layers and rules
 cargo architecture graph --format json         # crate dependency edges
@@ -36,6 +38,10 @@ file" as clean either: unanalyzable code is reported as `AA-RS-008`
 (`UNRESOLVED` precision), which is a warning by default and an error under
 `--strict`. That is the fail-closed rule: **absence of findings on
 unanalyzed code proves nothing.**
+
+The `json-report` envelope keeps the same exit codes but adds an explicit
+`outcome` and `coverage` so a gate can distinguish "clean" from "clean but
+incomplete". See [common-result-contract.md](common-result-contract.md).
 
 ## Reading SARIF output
 
@@ -91,3 +97,17 @@ See [examples/ci-precommit](../examples/ci-precommit/README.md): a
 workflow snippet (runs the check, validates the SARIF version, uploads the
 document). The `strict` job in `.github/workflows/ci.yml` runs the same
 positive + negative probes on every push.
+
+For a cross-analyzer gate, emit the common envelope and run the stdlib gate
+(see [common-result-contract.md](common-result-contract.md)):
+
+```sh
+cargo architecture check --format json-report --head "$GITHUB_SHA" \
+  > architecture-envelope.json
+python3 tools/analyzer-gate/analyzer_gate.py --config gate.json
+```
+
+The gate fails closed on missing/corrupt/unknown-schema envelopes, wrong
+tool identity, invalid status, required `ERROR`/`SKIP`, missing or mismatched
+HEAD, contract-digest mismatch, coverage over the allowance, duplicate
+configuration, exit/outcome inconsistency, and stale head evidence.

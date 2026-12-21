@@ -7,6 +7,33 @@ human-readable summary, not a machine contract.
 
 ## [Unreleased]
 
+### Issue #68 — common CI execution contract, fail-closed validation, adoption metrics
+
+- `check --format json-report`: additive common result envelope
+  (`schema_version`, `tool`, `outcome`, `status`, `head`, `contract`,
+  `coverage`, `summary`, normalized `diagnostics`, `metrics`, `details`).
+  Legacy human/JSON/SARIF output and exit codes are unchanged.
+- `check --head <REV>`: HEAD evidence resolved with
+  `git rev-parse --verify <rev>^{commit}` in the manifest directory; null
+  (never fabricated) when there is no git metadata or the revision is
+  unknown.
+- `contract.digest`: dependency-free SHA-256 of the exact contract file
+  bytes (NIST-vector tested) plus `contract.source`. The expected digest
+  must be pinned outside the analyzed repository.
+- Coverage aggregation (analyzed/skipped/not-applicable targets,
+  unresolved, unsupported, `important_unresolved`, `by_reason`) derived
+  from actual analysis records; no invented percentages.
+- `Diagnostic.reason`: structured `AA-RS-008` reason, internal only (never
+  serialized into legacy outputs).
+- `check --metrics-out <PATH>`: optional local JSONL adoption record per
+  run (`head`, contract digest, outcome, exit code, counts, duration); off
+  by default, no network telemetry.
+- `tools/analyzer-gate/analyzer_gate.py`: stdlib-only common CI gate
+  implementing the section-8 fail-closed rules, with a unittest suite driven
+  by fake analyzer shell scripts and a CI job.
+- `docs/common-result-contract.md`: envelope, HEAD, trust boundary,
+  coverage definitions, metrics, and gate usage.
+
 ## [0.1.0] — 2026-12-08 (draft)
 
 First release. Static architecture analysis for Rust (Cargo) workspaces:

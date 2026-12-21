@@ -7,20 +7,27 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
+use std::time::Instant;
 
 use architecture_analyzer::cargo_graph::build_crate_graph;
-use architecture_analyzer::diagnostic::Severity;
+use architecture_analyzer::diagnostic::{Diagnostic, Severity};
 use architecture_analyzer::output::{render_human, render_json};
+use architecture_analyzer::report::{self, CheckResult, HeadEvidence, ReportInput, State, Status};
 use architecture_analyzer::rules::{self, AnalysisInput};
 use architecture_analyzer::rust_analysis::analyze_crate_sources;
 use architecture_analyzer::Contract;
 use clap::{Parser, Subcommand, ValueEnum};
+
+/// Tool identity recorded in the common result envelope.
+const TOOL_NAME: &str = "cargo-architecture";
 
 #[derive(Debug, Clone, Copy, ValueEnum)]
 enum Format {
     Human,
     Json,
     Sarif,
+    /// Common analyzer result envelope (additive; legacy formats unchanged).
+    JsonReport,
 }
 
 #[derive(Parser, Debug)]
@@ -53,6 +60,14 @@ enum Commands {
         format: Format,
         #[arg(long, default_value_t = false)]
         strict: bool,
+        /// Revision to record as HEAD evidence (defaults to HEAD). Only the
+        /// `json-report` envelope and `--metrics-out` expose it.
+        #[arg(long)]
+        head: Option<String>,
+        /// Append one JSONL adoption-metrics record per run to this file.
+        /// Local file only; off by default.
+        #[arg(long)]
+        metrics_out: Option<PathBuf>,
     },
     /// Explain the contract: layers, rules, and classification of crates.
     Explain {
@@ -103,7 +118,12 @@ fn main() -> ExitCode {
 fn run(cli: Cli) -> Result<ExitCode, String> {
     match cli.command {
         Commands::Init { force } => cmd_init(&cli, force),
-        Commands::Check { format, strict } => cmd_check(&cli, format, strict),
+        Commands::Check {
+            format,
+            strict,
+            ref head,
+            ref metrics_out,
+        } => cmd_check(&cli, format, strict, head.clone(), metrics_out.clone()),
         Commands::Explain { format } => cmd_explain(&cli, format),
         Commands::Graph { format } => cmd_graph(&cli, format),
         Commands::Diff {
@@ -301,6 +321,9 @@ fn cmd_init(cli: &Cli, force: bool) -> Result<ExitCode, String> {
 struct Loaded {
     contract: Contract,
     manifest: PathBuf,
+    contract_path: PathBuf,
+    /// Lowercase hex SHA-256 of the exact contract file bytes loaded.
+    contract_digest: String,
 }
 
 fn load(cli: &Cli) -> Result<Loaded, String> {
@@ -312,13 +335,19 @@ fn load(cli: &Cli) -> Result<Loaded, String> {
         ));
     }
     let contract_path = resolve_contract(cli, &manifest);
-    let contract = Contract::from_file(&contract_path).map_err(|source| {
-        format!(
-            "invalid contract file {}: {source}",
-            contract_path.display()
-        )
-    })?;
-    Ok(Loaded { contract, manifest })
+    let (contract, contract_digest) =
+        Contract::from_file_with_digest(&contract_path).map_err(|source| {
+            format!(
+                "invalid contract file {}: {source}",
+                contract_path.display()
+            )
+        })?;
+    Ok(Loaded {
+        contract,
+        manifest,
+        contract_path,
+        contract_digest,
+    })
 }
 
 /// R4 lane A (member iteration): merge a same-lib member analysis into the
@@ -408,10 +437,13 @@ fn merge_source_analysis(
     });
 }
 
-fn analyze(
-    loaded: &Loaded,
-    strict: bool,
-) -> Result<Vec<architecture_analyzer::diagnostic::Diagnostic>, String> {
+struct AnalysisRun {
+    diagnostics: Vec<Diagnostic>,
+    coverage: report::Coverage,
+    files_analyzed: u64,
+}
+
+fn analyze(loaded: &Loaded, strict: bool) -> Result<AnalysisRun, String> {
     let graph = build_crate_graph(&loaded.manifest)
         .map_err(|source| format!("cargo metadata failed: {source}"))?;
     let manifest_parent = loaded
@@ -450,7 +482,20 @@ fn analyze(
         workspace_root: &workspace_root,
         strict,
     };
-    Ok(rules::check(&input))
+    let diagnostics = rules::check(&input);
+    let coverage = report::CoverageInput {
+        contract: &loaded.contract,
+        graph: &graph,
+        sources: &sources,
+        diagnostics: &diagnostics,
+    }
+    .aggregate();
+    let files_analyzed = report::files_analyzed(&sources);
+    Ok(AnalysisRun {
+        diagnostics,
+        coverage,
+        files_analyzed,
+    })
 }
 
 fn emit(format: Format, diagnostics: &[architecture_analyzer::diagnostic::Diagnostic]) {
@@ -458,6 +503,9 @@ fn emit(format: Format, diagnostics: &[architecture_analyzer::diagnostic::Diagno
         Format::Human => print!("{}", render_human(diagnostics)),
         Format::Json => println!("{}", render_json(diagnostics)),
         Format::Sarif => println!("{}", render_sarif(diagnostics)),
+        Format::JsonReport => {
+            unreachable!("json-report is rendered by `cmd_check`")
+        }
     }
 }
 
@@ -643,10 +691,8 @@ fn render_sarif(diagnostics: &[architecture_analyzer::diagnostic::Diagnostic]) -
         .unwrap_or_else(|_| "{\"version\":\"2.1.0\"}".to_string())
 }
 
-fn cmd_check(cli: &Cli, format: Format, strict: bool) -> Result<ExitCode, String> {
-    let loaded = load(cli)?;
-    let diagnostics = analyze(&loaded, strict)?;
-    emit(format, &diagnostics);
+/// Legacy exit-code contract, unchanged: 0 clean, 1 violations, 2 strict gaps.
+fn check_exit_code(diagnostics: &[Diagnostic], strict: bool) -> u8 {
     if diagnostics
         .iter()
         .any(|diagnostic| diagnostic.severity == Severity::Error)
@@ -656,15 +702,197 @@ fn cmd_check(cli: &Cli, format: Format, strict: bool) -> Result<ExitCode, String
         let has_gap = diagnostics.iter().any(|diagnostic| {
             diagnostic.rule_id == rules::RULE_UNRESOLVED && diagnostic.severity == Severity::Error
         });
-        Ok(ExitCode::from(if has_gap && strict { 2 } else { 1 }))
+        if has_gap && strict {
+            2
+        } else {
+            1
+        }
     } else {
-        Ok(ExitCode::SUCCESS)
+        0
     }
 }
 
+/// Resolve HEAD evidence with git in the manifest/workspace directory.
+///
+/// `requested` defaults to `HEAD`. On any failure (no git metadata, unknown
+/// revision, malformed output) both `requested` and `resolved` are `null` and
+/// a reason is returned: a SHA is never fabricated.
+fn resolve_head(manifest: &Path, requested: Option<&str>) -> (HeadEvidence, Option<String>) {
+    let rev = requested.unwrap_or("HEAD");
+    let dir = manifest
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let expression = format!("{rev}^{{commit}}");
+    let output = std::process::Command::new("git")
+        .arg("-C")
+        .arg(dir)
+        .args(["rev-parse", "--verify", &expression])
+        .output();
+    match output {
+        Ok(output) if output.status.success() => {
+            let sha = String::from_utf8_lossy(&output.stdout).trim().to_string();
+            let is_full_lower_hex = sha.len() == 40
+                && sha
+                    .chars()
+                    .all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase());
+            if is_full_lower_hex {
+                (
+                    HeadEvidence {
+                        requested: Some(rev.to_string()),
+                        resolved: Some(sha),
+                        base: None,
+                    },
+                    None,
+                )
+            } else {
+                (
+                    HeadEvidence::default(),
+                    Some(format!(
+                        "head-unresolved: git returned a non-SHA for '{rev}' in {}",
+                        dir.display()
+                    )),
+                )
+            }
+        }
+        _ => (
+            HeadEvidence::default(),
+            Some(format!(
+                "head-unresolved: could not resolve '{rev}' in {} (no git metadata or unknown revision)",
+                dir.display()
+            )),
+        ),
+    }
+}
+
+fn append_metrics_record(path: &Path, record: &report::MetricsRecord) -> Result<(), String> {
+    use std::io::Write;
+    let line = serde_json::to_string(record)
+        .map_err(|source| format!("cannot render metrics record: {source}"))?;
+    let mut file = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)
+        .map_err(|source| format!("cannot open metrics file {}: {source}", path.display()))?;
+    writeln!(file, "{line}")
+        .map_err(|source| format!("cannot append metrics file {}: {source}", path.display()))
+}
+
+fn cmd_check(
+    cli: &Cli,
+    format: Format,
+    strict: bool,
+    head: Option<String>,
+    metrics_out: Option<PathBuf>,
+) -> Result<ExitCode, String> {
+    let started = Instant::now();
+    let loaded = load(cli)?;
+    let run = analyze(&loaded, strict)?;
+    let duration_ms = started.elapsed().as_millis() as u64;
+    let diagnostics = &run.diagnostics;
+    let exit_code = check_exit_code(diagnostics, strict);
+    let has_errors = diagnostics
+        .iter()
+        .any(|diagnostic| diagnostic.severity == Severity::Error);
+
+    // HEAD is evidence, not a gate policy: it is only collected when the
+    // caller asked for it (report/metrics) or supplied `--head`. The gate
+    // rejects a null/mismatched head when it requires one.
+    let needs_evidence =
+        matches!(format, Format::JsonReport) || metrics_out.is_some() || head.is_some();
+    let (head_evidence, head_reason) = if needs_evidence {
+        resolve_head(&loaded.manifest, head.as_deref())
+    } else {
+        (HeadEvidence::default(), None)
+    };
+
+    let no_target = run.coverage.analyzed_targets == 0 && !has_errors;
+    let state = if no_target {
+        State::NotApplicable
+    } else {
+        State::Executed
+    };
+    let result = if no_target {
+        CheckResult::NotEvaluated
+    } else if has_errors {
+        CheckResult::Fail
+    } else {
+        CheckResult::Pass
+    };
+    let mut reasons = Vec::new();
+    if let Some(reason) = head_reason {
+        reasons.push(reason);
+    }
+    if no_target {
+        reasons.push("no workspace members to analyze".to_string());
+    }
+    if result == CheckResult::Fail {
+        reasons.push(format!(
+            "{} error diagnostic(s)",
+            diagnostics
+                .iter()
+                .filter(|diagnostic| diagnostic.severity == Severity::Error)
+                .count()
+        ));
+    }
+    let status = Status {
+        state,
+        result,
+        reason: if reasons.is_empty() {
+            None
+        } else {
+            Some(reasons.join("; "))
+        },
+    };
+
+    // Where the loaded contract came from: an explicit `--contract` path, or
+    // the repository's default contract (the candidate under review).
+    let contract_source = if cli.contract.is_some() {
+        "explicit"
+    } else {
+        "candidate"
+    };
+    let contract_path = loaded.contract_path.display().to_string();
+    let report_input = ReportInput {
+        tool_name: TOOL_NAME,
+        tool_version: env!("CARGO_PKG_VERSION"),
+        command: "check",
+        diagnostics,
+        coverage: run.coverage.clone(),
+        head: head_evidence,
+        contract_path: &contract_path,
+        contract_digest: &loaded.contract_digest,
+        contract_source,
+        status,
+        exit_code: i32::from(exit_code),
+        duration_ms,
+        files_analyzed: run.files_analyzed,
+    };
+
+    match format {
+        Format::JsonReport => {
+            let report = report_input.build();
+            let rendered = serde_json::to_string_pretty(&report)
+                .map_err(|source| format!("cannot render json-report: {source}"))?;
+            println!("{rendered}");
+        }
+        other => emit(other, diagnostics),
+    }
+
+    if let Some(path) = metrics_out {
+        let timestamp_unix_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|elapsed| elapsed.as_millis() as u64)
+            .unwrap_or(0);
+        append_metrics_record(&path, &report_input.metrics_record(timestamp_unix_ms))?;
+    }
+
+    Ok(ExitCode::from(exit_code))
+}
+
 fn cmd_explain(cli: &Cli, format: Format) -> Result<ExitCode, String> {
-    if matches!(format, Format::Sarif) {
-        return Err("--format sarif is only supported for `check`".to_string());
+    if matches!(format, Format::Sarif | Format::JsonReport) {
+        return Err("--format sarif/json-report is only supported for `check`".to_string());
     }
     let loaded = load(cli)?;
     let contract = &loaded.contract;
@@ -701,13 +929,16 @@ fn cmd_explain(cli: &Cli, format: Format) -> Result<ExitCode, String> {
         Format::Sarif => {
             unreachable!("sarif rejected above for `explain`");
         }
+        Format::JsonReport => {
+            unreachable!("json-report rejected above for `explain`");
+        }
     }
     Ok(ExitCode::SUCCESS)
 }
 
 fn cmd_graph(cli: &Cli, format: Format) -> Result<ExitCode, String> {
-    if matches!(format, Format::Sarif) {
-        return Err("--format sarif is only supported for `check`".to_string());
+    if matches!(format, Format::Sarif | Format::JsonReport) {
+        return Err("--format sarif/json-report is only supported for `check`".to_string());
     }
     let loaded = load(cli)?;
     let graph = build_crate_graph(&loaded.manifest)
@@ -783,6 +1014,9 @@ fn cmd_graph(cli: &Cli, format: Format) -> Result<ExitCode, String> {
         Format::Sarif => {
             unreachable!("sarif rejected above for `graph`");
         }
+        Format::JsonReport => {
+            unreachable!("json-report rejected above for `graph`");
+        }
     }
     Ok(ExitCode::SUCCESS)
 }
@@ -797,6 +1031,9 @@ fn cmd_diff(
     format: Format,
     strict: bool,
 ) -> Result<ExitCode, String> {
+    if matches!(format, Format::JsonReport) {
+        return Err("--format json-report is only supported for `check`".to_string());
+    }
     let diagnostics =
         architecture_analyzer::contract_diff::diff_contract_files(trusted, candidate, strict)?;
     emit(format, &diagnostics);

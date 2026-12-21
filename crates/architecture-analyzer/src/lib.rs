@@ -5,6 +5,7 @@ pub mod contract_diff;
 pub mod diagnostic;
 pub mod drift;
 pub mod output;
+pub mod report;
 pub mod rules;
 pub mod rust_analysis;
 

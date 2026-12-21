@@ -105,6 +105,20 @@ fn inventory() -> Vec<InventoryEntry> {
             rationale:
                 "docs/strict-selfcheck.md: #[cfg(test)] unit-test modules, analyzed as written",
         },
+        InventoryEntry {
+            file_suffix: "crates/architecture-analyzer/src/report.rs",
+            reason_marker: "(cfg-gated)",
+            class: Class::CfgLimit,
+            rationale:
+                "docs/strict-selfcheck.md: #[cfg(test)] unit-test module, analyzed as written",
+        },
+        InventoryEntry {
+            file_suffix: "crates/architecture-contract/src/sha256.rs",
+            reason_marker: "(cfg-gated)",
+            class: Class::CfgLimit,
+            rationale:
+                "docs/strict-selfcheck.md: #[cfg(test)] unit-test module, analyzed as written",
+        },
     ]
 }
 
@@ -429,7 +443,7 @@ fn strict_selfcheck_class_coverage() {
             "real-violation"
         ]
     );
-    // Today's inventory uses cfg-limit (5 findings); macro-limit is the
+    // Today's inventory uses cfg-limit (7 findings); macro-limit is the
     // fixed class (0 findings, guarded by regression test above).
     let list = inventory();
     let cfg_count: usize = list
@@ -437,7 +451,7 @@ fn strict_selfcheck_class_coverage() {
         .map(|entry| expected_match_count(entry.file_suffix))
         .sum();
     assert_eq!(
-        cfg_count, 5,
-        "expected 5 cfg-limit findings, update docs if this changes"
+        cfg_count, 7,
+        "expected 7 cfg-limit findings, update docs if this changes"
     );
 }
