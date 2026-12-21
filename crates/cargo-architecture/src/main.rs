@@ -786,8 +786,20 @@ fn cmd_check(
     metrics_out: Option<PathBuf>,
 ) -> Result<ExitCode, String> {
     let started = Instant::now();
-    let loaded = load(cli)?;
-    let run = analyze(&loaded, strict)?;
+    let loaded = match load(cli) {
+        Ok(loaded) => loaded,
+        Err(message) => {
+            let duration_ms = started.elapsed().as_millis() as u64;
+            return emit_error_envelope(cli, format, head.as_deref(), &message, duration_ms);
+        }
+    };
+    let run = match analyze(&loaded, strict) {
+        Ok(run) => run,
+        Err(message) => {
+            let duration_ms = started.elapsed().as_millis() as u64;
+            return emit_error_envelope(cli, format, head.as_deref(), &message, duration_ms);
+        }
+    };
     let duration_ms = started.elapsed().as_millis() as u64;
     let diagnostics = &run.diagnostics;
     let exit_code = check_exit_code(diagnostics, strict);
@@ -847,11 +859,7 @@ fn cmd_check(
 
     // Where the loaded contract came from: an explicit `--contract` path, or
     // the repository's default contract (the candidate under review).
-    let contract_source = if cli.contract.is_some() {
-        "explicit"
-    } else {
-        "candidate"
-    };
+    let contract_source = contract_source(cli);
     let contract_path = loaded.contract_path.display().to_string();
     let report_input = ReportInput {
         tool_name: TOOL_NAME,
@@ -888,6 +896,64 @@ fn cmd_check(
     }
 
     Ok(ExitCode::from(exit_code))
+}
+
+/// Contract provenance for the envelope: an explicit `--contract` path, or
+/// the repository's default contract (the candidate under review).
+fn contract_source(cli: &Cli) -> &'static str {
+    if cli.contract.is_some() {
+        "explicit"
+    } else {
+        "candidate"
+    }
+}
+
+/// Emit a best-effort ERROR envelope for `--format json-report`, then return
+/// the error unchanged so stderr and exit code 2 are preserved.
+///
+/// Legacy formats are untouched (empty stdout). HEAD is resolved when git is
+/// available; the contract digest covers whatever bytes exist at the resolved
+/// path (empty hex when unreadable).
+fn emit_error_envelope(
+    cli: &Cli,
+    format: Format,
+    head: Option<&str>,
+    message: &str,
+    duration_ms: u64,
+) -> Result<ExitCode, String> {
+    if !matches!(format, Format::JsonReport) {
+        return Err(message.to_string());
+    }
+    let manifest = resolve_manifest(cli);
+    let contract_path = resolve_contract(cli, &manifest);
+    let contract_path_display = contract_path.display().to_string();
+    let (head_evidence, _) = resolve_head(&manifest, head);
+    let contract_digest = std::fs::read(&contract_path)
+        .map(|bytes| architecture_analyzer::sha256::sha256_hex(&bytes))
+        .unwrap_or_default();
+    let report_input = ReportInput {
+        tool_name: TOOL_NAME,
+        tool_version: env!("CARGO_PKG_VERSION"),
+        command: "check",
+        diagnostics: &[],
+        coverage: report::Coverage::default(),
+        head: head_evidence,
+        contract_path: &contract_path_display,
+        contract_digest: &contract_digest,
+        contract_source: contract_source(cli),
+        status: Status {
+            state: State::Error,
+            result: CheckResult::NotEvaluated,
+            reason: Some(message.to_string()),
+        },
+        exit_code: 2,
+        duration_ms,
+        files_analyzed: 0,
+    };
+    let rendered = serde_json::to_string_pretty(&report_input.build())
+        .map_err(|source| format!("cannot render json-report: {source}"))?;
+    println!("{rendered}");
+    Err(message.to_string())
 }
 
 fn cmd_explain(cli: &Cli, format: Format) -> Result<ExitCode, String> {

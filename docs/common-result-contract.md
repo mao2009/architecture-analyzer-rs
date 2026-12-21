@@ -93,11 +93,24 @@ never serialized into legacy JSON/SARIF/human output. It feeds
 | executed | pass | PASS |
 | executed | not-evaluated | ERROR (fail-closed extension) |
 
-A zero-member workspace with no findings is reported as
+A run with no workspace-member targets and no findings would be reported as
 `not-applicable`/`not-evaluated` -> `SKIP` (the legacy exit code stays 0).
-Whether `SKIP` or incomplete coverage is acceptable is a **gate policy**
-decision, not an analyzer decision: a `PASS` with unresolved coverage is
-reported honestly and the gate decides.
+Note that `cargo metadata` itself rejects a zero-member virtual workspace,
+so in practice that case surfaces as an `ERROR` envelope. Whether `SKIP` or
+incomplete coverage is acceptable is a **gate policy** decision, not an
+analyzer decision: a `PASS` with unresolved coverage is reported honestly
+and the gate decides.
+
+### ERROR envelopes
+
+With `--format json-report`, a contract-load or analysis failure still emits
+an envelope to stdout: `status.state = error`, `status.result =
+not-evaluated`, `outcome = ERROR`, `exit_code = 2`, `status.reason` = the
+error string, and best-effort HEAD/contract evidence (null HEAD when git
+cannot resolve; digest of whatever bytes exist, empty hex if unreadable).
+Stderr keeps the error message and the process still exits 2. Legacy formats
+are unchanged (empty stdout), so the gate sees an explicit ERROR instead of
+a missing result.
 
 ## HEAD evidence (COMMON-F02)
 
@@ -222,7 +235,8 @@ Fail-closed rules (all reasons are listed, never just the first):
    derivation of `status.state` x `status.result` (§3) ->
    `result-invalid-status`
 5. required analyzer with outcome `ERROR` / `SKIP` -> `result-error` /
-   `result-skip` (`SKIP` allowed only with `allow_skip: true`)
+   `result-skip`. `SKIP` is allowed with `allow_skip: true`; `required:
+   false` makes the analyzer optional, so its `SKIP` is allowed regardless.
 6. expected head set and `head.resolved` null or different ->
    `result-head-missing` / `result-head-mismatch`
 7. trusted contract digest differs -> `result-contract-tampered`

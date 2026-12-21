@@ -1,5 +1,5 @@
 //! Strict self-check extension: R5 lane-A investigation (GitHub issue #44,
-//! AA-R5-05) of the five residual `cfg-gated` AA-RS-008 findings.
+//! AA-R5-05) of the residual `cfg-gated` AA-RS-008 findings.
 //!
 //! The residuals are all `#[cfg(test)]` unit-test-module gates
 //! (`diagnostic.rs`, `rules.rs`, `rust_analysis.rs`, contract `lib.rs`
