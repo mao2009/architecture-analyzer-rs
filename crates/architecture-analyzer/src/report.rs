@@ -23,8 +23,12 @@ pub const REPORT_SCHEMA_VERSION: u32 = 1;
 pub const COVERAGE_UNIT: &str = "workspace-member-crate";
 
 /// Execution state: did the analysis actually run?
+///
+/// Wire values are hyphenated (`not-applicable`), matching the shared
+/// contract and the Python gate. `snake_case` here would emit
+/// `not_applicable` and the gate would reject our own envelope.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
+#[serde(rename_all = "kebab-case")]
 pub enum State {
     Executed,
     Skipped,
@@ -34,7 +38,7 @@ pub enum State {
 
 /// Quality result: does the artifact satisfy the contract?
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
+#[serde(rename_all = "kebab-case")]
 pub enum CheckResult {
     Pass,
     Fail,
@@ -646,6 +650,37 @@ mod tests {
         diagnostic.precision = Some(Precision::Unresolved);
         diagnostic.reason = Some(reason.to_string());
         diagnostic
+    }
+
+    #[test]
+    fn state_and_result_wire_values_are_hyphenated() {
+        // The shared contract (and analyzer_gate.py) use `not-applicable` /
+        // `not-evaluated`, never snake_case variants.
+        assert_eq!(
+            serde_json::to_string(&State::NotApplicable).unwrap(),
+            "\"not-applicable\""
+        );
+        assert_eq!(
+            serde_json::to_string(&State::Skipped).unwrap(),
+            "\"skipped\""
+        );
+        assert_eq!(
+            serde_json::to_string(&State::Executed).unwrap(),
+            "\"executed\""
+        );
+        assert_eq!(serde_json::to_string(&State::Error).unwrap(), "\"error\"");
+        assert_eq!(
+            serde_json::to_string(&CheckResult::NotEvaluated).unwrap(),
+            "\"not-evaluated\""
+        );
+        assert_eq!(
+            serde_json::to_string(&CheckResult::Pass).unwrap(),
+            "\"pass\""
+        );
+        assert_eq!(
+            serde_json::to_string(&CheckResult::Fail).unwrap(),
+            "\"fail\""
+        );
     }
 
     #[test]

@@ -945,6 +945,91 @@ fn json_report_contract_digest_tracks_exact_file_bytes() {
     std::fs::remove_dir_all(&dir).ok();
 }
 
+/// First available Python interpreter, if any. The common gate is Python;
+/// the cross-boundary test skips on hosts without one instead of failing.
+fn python_interpreter() -> Option<&'static str> {
+    ["python3", "python"].into_iter().find(|candidate| {
+        Command::new(candidate)
+            .arg("--version")
+            .output()
+            .map(|output| output.status.success())
+            .unwrap_or(false)
+    })
+}
+
+#[test]
+fn error_envelope_from_the_binary_is_accepted_by_the_common_gate() {
+    // F1 cross-boundary guard: the *real* Rust envelope (here an ERROR run
+    // with `result: "not-evaluated"`) must satisfy the Python gate's
+    // vocabulary. A snake_case `not_evaluated` would be rejected there.
+    let Some(python) = python_interpreter() else {
+        eprintln!("skipping cross-boundary gate test: no Python interpreter");
+        return;
+    };
+    let dir = temp_copy_of_fixture("clean", "error-envelope");
+    let contract = dir.join("architecture.contract.json");
+    std::fs::write(&contract, "{ not valid json").unwrap();
+
+    let (code, stdout, stderr) = check_at(&dir, &["--format", "json-report"]);
+    assert_eq!(code, 2, "{stderr}");
+    let envelope: serde_json::Value =
+        serde_json::from_str(&stdout).expect("json-report must emit an ERROR envelope");
+    assert_eq!(envelope["outcome"], "ERROR");
+    assert_eq!(envelope["status"]["state"], "error");
+    assert_eq!(envelope["status"]["result"], "not-evaluated");
+    assert_eq!(envelope["exit_code"], 2);
+    assert!(
+        envelope["status"]["reason"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("invalid contract"),
+        "{}",
+        envelope["status"]
+    );
+
+    // Legacy formats stay unchanged on the same failure: stderr only.
+    let (legacy_code, legacy_stdout, _) = check_at(&dir, &["--format", "json"]);
+    assert_eq!(legacy_code, 2);
+    assert!(
+        legacy_stdout.trim().is_empty(),
+        "legacy formats must not gain an envelope: {legacy_stdout}"
+    );
+
+    let envelope_path = dir.join("envelope.json");
+    std::fs::write(&envelope_path, &stdout).unwrap();
+    let config_path = dir.join("gate.json");
+    let config = serde_json::json!({
+        "schema_version": 1,
+        "expected_head": serde_json::Value::Null,
+        "analyzers": [{
+            "id": "cargo-architecture",
+            "result": envelope_path.to_str().unwrap(),
+            "required": false,
+            "allow_skip": false,
+            "trusted_contract_digest": serde_json::Value::Null,
+            "max_important_unresolved": 0
+        }]
+    });
+    std::fs::write(&config_path, serde_json::to_string_pretty(&config).unwrap()).unwrap();
+    let gate =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tools/analyzer-gate/analyzer_gate.py");
+    let output = Command::new(python)
+        .arg(&gate)
+        .arg("--config")
+        .arg(&config_path)
+        .output()
+        .expect("python gate runs");
+    let gate_stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        output.status.success(),
+        "gate must accept the real ERROR envelope: {gate_stdout}\n{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let gate_report: serde_json::Value = serde_json::from_str(&gate_stdout).unwrap();
+    assert_eq!(gate_report["outcome"], "PASS");
+    std::fs::remove_dir_all(&dir).ok();
+}
+
 #[test]
 fn metrics_out_appends_one_jsonl_record_per_run_and_is_off_by_default() {
     let dir = std::env::temp_dir().join(format!(
@@ -955,13 +1040,30 @@ fn metrics_out_appends_one_jsonl_record_per_run_and_is_off_by_default() {
             .unwrap()
             .as_nanos()
     ));
-    std::fs::create_dir_all(&dir).unwrap();
-    let log = dir.join("metrics.jsonl");
+    let off_dir = dir.join("off-by-default");
+    std::fs::create_dir_all(&off_dir).unwrap();
+
+    // Off by default: a run without the flag creates no JSONL file at all.
+    let (code, _, _) = check("clean", &[]);
+    assert_eq!(code, 0);
+    let jsonl_files: Vec<_> = std::fs::read_dir(&off_dir)
+        .unwrap()
+        .filter_map(|entry| entry.ok())
+        .filter(|entry| entry.path().extension().is_some_and(|ext| ext == "jsonl"))
+        .collect();
+    assert!(
+        jsonl_files.is_empty(),
+        "--metrics-out must be off by default, found {jsonl_files:?}"
+    );
+
+    // With the flag: one appended record per run.
+    let log = off_dir.join("metrics.jsonl");
     let log_s = log.to_str().unwrap().to_string();
     for _ in 0..2 {
         let (code, _, stderr) = check("clean", &["--metrics-out", &log_s]);
         assert_eq!(code, 0, "{stderr}");
     }
+    assert!(log.exists(), "--metrics-out must create the log file");
     let lines: Vec<String> = std::fs::read_to_string(&log)
         .unwrap()
         .lines()
@@ -982,11 +1084,6 @@ fn metrics_out_appends_one_jsonl_record_per_run_and_is_off_by_default() {
         assert!(record["duration_ms"].is_u64());
         assert!(record["timestamp_unix_ms"].is_u64());
     }
-    // Off by default: no file appears without the flag.
-    let absent = dir.join("absent.jsonl");
-    let (code, _, _) = check("clean", &[]);
-    assert_eq!(code, 0);
-    assert!(!absent.exists());
     std::fs::remove_dir_all(&dir).ok();
 }
 

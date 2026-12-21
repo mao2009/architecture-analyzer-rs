@@ -87,9 +87,10 @@ def load_config(path: str) -> dict[str, Any]:
 
     if not isinstance(data, dict):
         raise ConfigError("gate config must be a JSON object")
-    if data.get("schema_version") != SCHEMA_VERSION:
+    config_version = data.get("schema_version")
+    if isinstance(config_version, bool) or config_version != SCHEMA_VERSION:
         raise ConfigError(
-            f"unsupported gate config schema_version: {data.get('schema_version')!r}"
+            f"unsupported gate config schema_version: {config_version!r}"
         )
 
     expected_head = data.get("expected_head")
@@ -178,8 +179,10 @@ def evaluate(analyzer: dict[str, Any], expected_head: str | None) -> tuple[Any, 
     if not isinstance(envelope, dict):
         return None, [RESULT_CORRUPT]
 
-    # Rule 2: unknown schema version.
-    if envelope.get("schema_version") != SCHEMA_VERSION:
+    # Rule 2: unknown schema version. `True == 1` in Python, so a boolean
+    # version must be rejected explicitly.
+    schema_version = envelope.get("schema_version")
+    if isinstance(schema_version, bool) or schema_version != SCHEMA_VERSION:
         reasons.append(RESULT_UNKNOWN_SCHEMA)
 
     # Rule 3: wrong tool.
@@ -189,17 +192,27 @@ def evaluate(analyzer: dict[str, Any], expected_head: str | None) -> tuple[Any, 
 
     # Rule 4: status/outcome vocabulary *and* outcome derivation. An
     # envelope may not claim PASS while its state/result say ERROR (or any
-    # other contradictory combination).
+    # other contradictory combination). Values are guarded with isinstance:
+    # a list/dict would otherwise raise TypeError on set membership.
     status = envelope.get("status")
     outcome = envelope.get("outcome")
     state = status.get("state") if isinstance(status, dict) else None
     check_result = status.get("result") if isinstance(status, dict) else None
-    if state not in STATES or check_result not in RESULTS or outcome not in OUTCOMES:
+    if (
+        not isinstance(state, str)
+        or state not in STATES
+        or not isinstance(check_result, str)
+        or check_result not in RESULTS
+        or not isinstance(outcome, str)
+        or outcome not in OUTCOMES
+    ):
         reasons.append(RESULT_INVALID_STATUS)
     elif outcome != derive_outcome(state, check_result):
         reasons.append(RESULT_INVALID_STATUS)
 
-    # Rule 5: required analyzers must not ERROR or SKIP.
+    # Rule 5: ERROR/SKIP fail a *required* analyzer. `allow_skip` can
+    # additionally permit SKIP for a required one; `required: false` already
+    # makes the analyzer optional, so its SKIP is allowed regardless.
     if analyzer["required"]:
         if outcome == "ERROR":
             reasons.append(RESULT_ERROR)

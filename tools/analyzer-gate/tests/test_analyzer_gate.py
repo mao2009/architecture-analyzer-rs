@@ -203,6 +203,39 @@ class GateTest(unittest.TestCase):
         self.assertEqual(code, 0, report)
         self.assertEqual(report["reasons"], [])
 
+    def test_non_string_status_values_are_rejected_not_crashing(self) -> None:
+        # A list is unhashable: set membership would raise TypeError and
+        # kill the JSON report if the gate did not guard the type first.
+        weird = envelope(
+            status={"state": ["executed"], "result": "pass", "reason": None}
+        )
+        result = self.fake_analyzer("weird-status", weird)
+        code, report, _ = self.run_gate([self.analyzer(result)])
+        self.assertEqual(code, 1)
+        self.assertIsNotNone(report, "gate must still print a JSON report")
+        self.assertIn("result-invalid-status", self.reasons(report))
+
+    def test_boolean_schema_version_is_rejected(self) -> None:
+        # In Python `True == 1`; a boolean version is not schema version 1.
+        result = self.fake_analyzer("bool-schema", envelope(schema_version=True))
+        code, report, _ = self.run_gate([self.analyzer(result)])
+        self.assertEqual(code, 1)
+        self.assertIn("result-unknown-schema", self.reasons(report))
+
+    def test_optional_analyzer_skip_is_allowed(self) -> None:
+        # `required: false` makes the analyzer optional: SKIP passes even
+        # without allow_skip (allow_skip only extends a *required* one).
+        skipped = envelope(
+            outcome="SKIP",
+            status={"state": "skipped", "result": "not-evaluated", "reason": "x"},
+        )
+        result = self.fake_analyzer("optional-skip", skipped)
+        code, report, _ = self.run_gate(
+            [self.analyzer(result, required=False, allow_skip=False)]
+        )
+        self.assertEqual(code, 0, report)
+        self.assertNotIn("result-skip", self.reasons(report))
+
     def test_required_skip_fails_unless_allowed(self) -> None:
         skipped = envelope(
             outcome="SKIP",
