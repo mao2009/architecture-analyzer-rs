@@ -998,6 +998,8 @@ fn emit_error_envelope(
         exit_code: 2,
         duration_ms,
         files_analyzed: 0,
+        // No coverage baseline is read on the error path: nothing to diff.
+        coverage_diff: None,
     };
     let rendered = serde_json::to_string_pretty(&report_input.build())
         .map_err(|source| format!("cannot render json-report: {source}"))?;
