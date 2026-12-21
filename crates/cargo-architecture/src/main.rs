@@ -797,6 +797,7 @@ fn resolve_explicit_head(manifest: &Path, rev: &str) -> Result<HeadEvidence, Str
         ));
     }
     let status = git_stdout(dir, &["status", "--porcelain", "--untracked-files=all"])?;
+    check_tracked_status(&status, &worktree)?;
     for line in status.lines() {
         if line.starts_with("?? ") {
             let path = Path::new(line.get(3..).unwrap_or("").trim());
@@ -806,10 +807,6 @@ fn resolve_explicit_head(manifest: &Path, rev: &str) -> Result<HeadEvidence, Str
                     path.display()
                 ));
             }
-        } else if !line.trim().is_empty() {
-            return Err(format!(
-                "head-dirty: tracked changes in the working tree; analyzed content is not commit {worktree}"
-            ));
         }
     }
     Ok(HeadEvidence {
@@ -835,6 +832,26 @@ fn git_paths_succeed(dir: &Path, args: &[&str], paths: &[PathBuf]) -> bool {
         .output()
         .map(|output| output.status.success())
         .unwrap_or(false)
+}
+
+/// Reject tracked files that are modified or deleted (staged or unstaged).
+/// Untracked entries are handled separately: only ones the analyzer reads are
+/// relevant, and ignore status is deliberately not consulted.
+fn check_tracked_status(status: &str, worktree: &str) -> Result<(), String> {
+    for line in status.lines() {
+        if line.trim().is_empty() || line.starts_with("?? ") {
+            continue;
+        }
+        return Err(format!(
+            "head-dirty: tracked changes in the working tree; analyzed content is not commit {worktree}"
+        ));
+    }
+    Ok(())
+}
+
+fn check_tracked_worktree(dir: &Path, worktree: &str) -> Result<(), String> {
+    let status = git_stdout(dir, &["status", "--porcelain", "--untracked-files=all"])?;
+    check_tracked_status(&status, worktree)
 }
 
 /// Verify that every source file the analyzer actually read is tracked at
@@ -1017,7 +1034,14 @@ fn cmd_check(
             return emit_error_envelope(cli, format, head.as_deref(), &message, duration_ms);
         }
     } else if head_evidence.resolved.is_some() {
-        if let Err(message) = verify_analyzed_files(&loaded.manifest, &run.analyzed_files) {
+        // AA-R02-F2: a tracked deletion or manifest change can remove files
+        // from (or change) the analyzed set, so the analyzed-set check alone
+        // cannot see it. Reuse the explicit path's tracked-change check; the
+        // default path keeps its exit code and only drops HEAD evidence.
+        let worktree = head_evidence.resolved.clone().unwrap_or_default();
+        let verification = check_tracked_worktree(head_dir(&loaded.manifest), &worktree)
+            .and_then(|()| verify_analyzed_files(&loaded.manifest, &run.analyzed_files));
+        if let Err(message) = verification {
             head_evidence = HeadEvidence::default();
             head_reason = Some(message);
         }

@@ -155,7 +155,10 @@ part of the commit. If any analyzed file is untracked, ignored, or modified:
 - the explicit `--head` path exits 2 with an ERROR envelope.
 
 Untracked files the analyzer does not read (logs, `Cargo.lock`, `target/`)
-keep the existing behavior.
+keep the existing behavior. The default path also withholds HEAD evidence
+when any tracked file is modified or deleted (staged or unstaged), including
+`Cargo.toml`/`Cargo.lock`: such changes can alter what is analyzed without
+leaving a trace in the analyzed-file set.
 
 ## Trusted contract identity (COMMON-F05)
 

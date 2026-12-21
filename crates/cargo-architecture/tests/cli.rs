@@ -797,10 +797,23 @@ fn json_report_envelope_shape_on_clean_fixture() {
     assert_eq!(report["status"]["state"], "executed");
     assert_eq!(report["status"]["result"], "pass");
     assert_eq!(report["exit_code"], 0);
-    assert_eq!(report["head"]["requested"], "HEAD");
-    let resolved = report["head"]["resolved"].as_str().unwrap_or_default();
-    assert_eq!(resolved.len(), 40, "resolved HEAD must be a full SHA");
-    assert!(resolved.chars().all(|c| c.is_ascii_hexdigit()));
+    // During development the enclosing repository may be dirty; HEAD
+    // evidence is then deliberately withheld (`head-dirty`). When present it
+    // must be a full SHA.
+    if let Some(resolved) = report["head"]["resolved"].as_str() {
+        assert_eq!(report["head"]["requested"], "HEAD");
+        assert_eq!(resolved.len(), 40, "resolved HEAD must be a full SHA");
+        assert!(resolved.chars().all(|c| c.is_ascii_hexdigit()));
+    } else {
+        assert!(
+            report["status"]["reason"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("head-dirty"),
+            "{}",
+            report["status"]
+        );
+    }
     assert_sha256_field(&report["contract"]["digest"]);
     assert_eq!(report["contract"]["source"], "explicit");
     assert!(report["coverage"]["analyzed_targets"].as_u64().unwrap() >= 1);
@@ -1026,9 +1039,12 @@ fn metrics_out_appends_one_jsonl_record_per_run_and_is_off_by_default() {
     ));
     let off_dir = dir.join("off-by-default");
     std::fs::create_dir_all(&off_dir).unwrap();
+    // A git workspace keeps the HEAD record meaningful regardless of whether
+    // the enclosing repository is dirty during development.
+    let workspace = init_git_workspace("metrics-head");
 
     // Off by default: a run without the flag creates no JSONL file at all.
-    let (code, _, _) = check("clean", &[]);
+    let (code, _, _) = check_at(&workspace, &[]);
     assert_eq!(code, 0);
     let jsonl_files: Vec<_> = std::fs::read_dir(&off_dir)
         .unwrap()
@@ -1044,7 +1060,7 @@ fn metrics_out_appends_one_jsonl_record_per_run_and_is_off_by_default() {
     let log = off_dir.join("metrics.jsonl");
     let log_s = log.to_str().unwrap().to_string();
     for _ in 0..2 {
-        let (code, _, stderr) = check("clean", &["--metrics-out", &log_s]);
+        let (code, _, stderr) = check_at(&workspace, &["--metrics-out", &log_s]);
         assert_eq!(code, 0, "{stderr}");
     }
     assert!(log.exists(), "--metrics-out must create the log file");
@@ -1068,6 +1084,7 @@ fn metrics_out_appends_one_jsonl_record_per_run_and_is_off_by_default() {
         assert!(record["duration_ms"].is_u64());
         assert!(record["timestamp_unix_ms"].is_u64());
     }
+    std::fs::remove_dir_all(&workspace).ok();
     std::fs::remove_dir_all(&dir).ok();
 }
 
@@ -1516,4 +1533,165 @@ fn explicit_head_ignores_non_analyzed_untracked_files() {
     assert_eq!(code, 0, "{stderr}");
     assert_eq!(report["head"]["resolved"], sha);
     std::fs::remove_dir_all(&dir).ok();
+}
+
+// --- PR #69 AA-R02-F2: tracked deletions/manifest changes invalidate HEAD. ---
+
+fn assert_default_report_not_head_verified(python: &str, dir: &Path, sha: &str) {
+    let (code, report, stderr) = report_at(dir, &[]);
+    assert_eq!(code, 0, "ordinary analysis keeps its exit code: {stderr}");
+    assert!(
+        report["head"]["resolved"].is_null(),
+        "a tracked worktree change must clear HEAD evidence: {}",
+        report["head"]
+    );
+    assert!(
+        report["status"]["reason"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("head-dirty"),
+        "{}",
+        report["status"]
+    );
+    let (gate_code, gate_report) = run_gate_on(python, dir, &report, Some(sha), true);
+    assert_eq!(
+        gate_code, 1,
+        "an expected-head gate must reject unverified evidence: {gate_report}"
+    );
+    assert!(reasons_contain(&gate_report, "result-head-missing"));
+}
+
+#[test]
+fn deleted_tracked_rust_source_is_not_head_verified() {
+    let Some(python) = python_interpreter() else {
+        eprintln!("skipping: no Python interpreter");
+        return;
+    };
+    let dir = init_git_workspace("f2-deleted");
+    let contract_path = dir.join("architecture.contract.json");
+    let mut contract: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&contract_path).unwrap()).unwrap();
+    contract["rules"]["unsafe_policy"]["mode"] = serde_json::json!("deny");
+    std::fs::write(
+        &contract_path,
+        serde_json::to_string_pretty(&contract).unwrap(),
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("app/src/extra.rs"),
+        "pub fn bad() -> u32 { unsafe { 1 } }\n",
+    )
+    .unwrap();
+    git(&dir, &["add", "-A"]);
+    git(&dir, &["commit", "-q", "-m", "violation"]);
+    let sha = git(&dir, &["rev-parse", "HEAD"]);
+
+    // The committed extra.rs is a detectable contract violation.
+    let (code, report, stderr) = report_at(&dir, &[]);
+    assert_eq!(code, 1, "extra.rs must be detected: {report} {stderr}");
+    assert!(
+        report["metrics"]["by_rule"].get("AA-RS-006").is_some(),
+        "{report}"
+    );
+
+    // Deleting it removes the violation from the analyzed set, but the
+    // worktree is no longer the reported commit.
+    std::fs::remove_file(dir.join("app/src/extra.rs")).unwrap();
+    assert_default_report_not_head_verified(python, &dir, &sha);
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
+fn manifest_change_is_not_head_verified() {
+    let Some(python) = python_interpreter() else {
+        eprintln!("skipping: no Python interpreter");
+        return;
+    };
+    let dir = init_multi_member_git_workspace("f2-manifest");
+    let sha = git(&dir, &["rev-parse", "HEAD"]);
+
+    // Sanity: the clean tree is head-verified.
+    let (code, report, _) = report_at(&dir, &[]);
+    assert_eq!(code, 0);
+    assert_eq!(report["head"]["resolved"], sha);
+
+    // The dependency is removed: the cargo graph changes while every Rust
+    // source file stays byte-identical.
+    let manifest = dir.join("app/Cargo.toml");
+    let text = std::fs::read_to_string(&manifest).unwrap();
+    let changed = text.replace("[dependencies]\nfx_core = { path = \"../core\" }\n", "");
+    assert_ne!(text, changed, "fixture must actually remove the dependency");
+    std::fs::write(&manifest, changed).unwrap();
+
+    assert_default_report_not_head_verified(python, &dir, &sha);
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
+fn staged_tracked_deletion_is_not_head_verified() {
+    let Some(python) = python_interpreter() else {
+        eprintln!("skipping: no Python interpreter");
+        return;
+    };
+    let dir = init_git_workspace("f2-staged-delete");
+    std::fs::write(
+        dir.join("app/src/extra.rs"),
+        "pub fn extra() -> u32 { 1 }\n",
+    )
+    .unwrap();
+    git(&dir, &["add", "-A"]);
+    git(&dir, &["commit", "-q", "-m", "extra"]);
+    let sha = git(&dir, &["rev-parse", "HEAD"]);
+    git(&dir, &["rm", "-q", "app/src/extra.rs"]);
+
+    assert_default_report_not_head_verified(python, &dir, &sha);
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+fn init_multi_member_git_workspace(tag: &str) -> PathBuf {
+    let dir = unique_temp_dir(tag);
+    std::fs::create_dir_all(dir.join("app/src")).unwrap();
+    std::fs::create_dir_all(dir.join("core/src")).unwrap();
+    std::fs::write(
+        dir.join("Cargo.toml"),
+        "[workspace]\nmembers = [\"app\", \"core\"]\n",
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("architecture.contract.json"),
+        r#"{
+  "schema_version": 1,
+  "layers": [
+    { "name": "app", "crates": ["fx_app"] },
+    { "name": "core", "crates": ["fx_core"] }
+  ],
+  "rules": {
+    "allow": [{ "from": "app", "to": "core" }],
+    "unsafe_policy": { "mode": "warn" }
+  },
+  "unclassified": { "mode": "allow" }
+}
+"#,
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("app/Cargo.toml"),
+        "[package]\nname = \"fx_app\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[dependencies]\nfx_core = { path = \"../core\" }\n",
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("app/src/lib.rs"),
+        "pub fn value() -> u32 { fx_core::value() }\n",
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("core/Cargo.toml"),
+        "[package]\nname = \"fx_core\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    )
+    .unwrap();
+    std::fs::write(dir.join("core/src/lib.rs"), "pub fn value() -> u32 { 1 }\n").unwrap();
+    git(&dir, &["init", "-q"]);
+    git(&dir, &["add", "-A"]);
+    git(&dir, &["commit", "-q", "-m", "A"]);
+    dir
 }
