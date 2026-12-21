@@ -32,9 +32,17 @@ reproduced, and left visible on purpose.
 - **Cycles are module-level only** (AA-RS-011 over `use` edges). Cargo
   forbids crate cycles; design-level module cycles are reported, but
   there is no cross-crate module-cycle view.
-- **No baseline ratcheting in `check`.** The `Baseline` model exists for
-  review workflows; `check` does not consume
-  `architecture.baseline.json` (no flag reads it).
+- **No baseline ratcheting in `check` (except coverage).** The `Baseline`
+  model exists for review workflows; `check` does not consume
+  `architecture.baseline.json` (no flag reads it). `--coverage-baseline`
+  compares unresolved counts only: it is a ratchet annotation, not a
+  finding baseline, and it never suppresses diagnostics.
+- **Process-boundary detection is syntactic.** `process_policy` sees
+  `Command::new` constructions through plain imports, `use ... as` aliases,
+  and fully-qualified paths, but not macros, type aliases, or values built in
+  another function. Hidden sites stay fail-closed via macro-expansion
+  `AA-RS-008` markers under `--strict`; dynamic program names are reported as
+  `AA-RS-015`, never guessed.
 
 ## Known bugs (tracked, with repro)
 

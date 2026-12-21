@@ -77,6 +77,7 @@ pub fn diff_contracts(trusted: &Contract, candidate: &Contract) -> ContractDiff 
     diff_layers(trusted, candidate, &mut weakening, &mut strengthening);
     diff_banned_apis(trusted, candidate, &mut weakening, &mut strengthening);
     diff_external_crates(trusted, candidate, &mut weakening, &mut strengthening);
+    diff_process_policy(trusted, candidate, &mut weakening, &mut strengthening);
     diff_policy_modes(trusted, candidate, &mut weakening, &mut strengthening);
     diff_exceptions(trusted, candidate, &mut weakening, &mut strengthening);
 
@@ -603,6 +604,100 @@ fn diff_external_crates(
                     "allowed external crate '{name}' removed (rules/allowed_external_crates)"
                 ));
             }
+        }
+    }
+}
+
+/// Process-boundary diff (AA-F02). Widening what may spawn, removing an
+/// explicit denial, adding an allowed executable, or downgrading the mode is
+/// weakening; the reverse is strengthening. Removing the policy entirely is
+/// weakening (it disables the boundary); adding one is strengthening.
+fn diff_process_policy(
+    trusted: &Contract,
+    candidate: &Contract,
+    weakening: &mut Vec<String>,
+    strengthening: &mut Vec<String>,
+) {
+    match (
+        trusted.rules.process_policy.as_ref(),
+        candidate.rules.process_policy.as_ref(),
+    ) {
+        (None, None) => {}
+        (None, Some(_)) => strengthening
+            .push("process policy added where none existed (rules/process_policy)".to_string()),
+        (Some(_), None) => weakening.push(
+            "process policy removed, disabling the process boundary (rules/process_policy)"
+                .to_string(),
+        ),
+        (Some(trusted), Some(candidate)) => {
+            let trusted_allowed: BTreeSet<&str> =
+                trusted.allowed_layers.iter().map(String::as_str).collect();
+            let candidate_allowed: BTreeSet<&str> = candidate
+                .allowed_layers
+                .iter()
+                .map(String::as_str)
+                .collect();
+            for layer in candidate_allowed.difference(&trusted_allowed) {
+                weakening.push(format!(
+                    "process policy allowed layer '{layer}' added (rules/process_policy)"
+                ));
+            }
+            for layer in trusted_allowed.difference(&candidate_allowed) {
+                strengthening.push(format!(
+                    "process policy allowed layer '{layer}' removed (rules/process_policy)"
+                ));
+            }
+            let trusted_denied: BTreeSet<&str> =
+                trusted.denied_layers.iter().map(String::as_str).collect();
+            let candidate_denied: BTreeSet<&str> =
+                candidate.denied_layers.iter().map(String::as_str).collect();
+            for layer in trusted_denied.difference(&candidate_denied) {
+                weakening.push(format!(
+                    "process policy denied layer '{layer}' removed (rules/process_policy)"
+                ));
+            }
+            for layer in candidate_denied.difference(&trusted_denied) {
+                strengthening.push(format!(
+                    "process policy denied layer '{layer}' added (rules/process_policy)"
+                ));
+            }
+            match (
+                trusted.allowed_executables.as_ref(),
+                candidate.allowed_executables.as_ref(),
+            ) {
+                (None, Some(_)) => strengthening.push(
+                    "process policy executable allow-list added (rules/process_policy)".to_string(),
+                ),
+                (Some(_), None) => weakening.push(
+                    "process policy executable allow-list removed (rules/process_policy)"
+                        .to_string(),
+                ),
+                (Some(trusted_list), Some(candidate_list)) => {
+                    let trusted_set: BTreeSet<&str> =
+                        trusted_list.iter().map(String::as_str).collect();
+                    let candidate_set: BTreeSet<&str> =
+                        candidate_list.iter().map(String::as_str).collect();
+                    for executable in candidate_set.difference(&trusted_set) {
+                        weakening.push(format!(
+                            "process policy allowed executable '{executable}' added (rules/process_policy)"
+                        ));
+                    }
+                    for executable in trusted_set.difference(&candidate_set) {
+                        strengthening.push(format!(
+                            "process policy allowed executable '{executable}' removed (rules/process_policy)"
+                        ));
+                    }
+                }
+                (None, None) => {}
+            }
+            // Reuse the deny > warn > allow ranking: only deny/warn are valid.
+            diff_one_mode(
+                "rules/process_policy",
+                &trusted.mode,
+                &candidate.mode,
+                weakening,
+                strengthening,
+            );
         }
     }
 }

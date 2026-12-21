@@ -22,7 +22,7 @@ use architecture_contract::{Baseline, BaselineEntry, Contract, Exception};
 
 use crate::cargo_graph::{CrateGraph, CrateNode, DependencyKind};
 use crate::diagnostic::{sort_diagnostics, Diagnostic, Precision, Severity};
-use crate::rust_analysis::{ModuleDepKind, SourceAnalysis, UnsafeKind};
+use crate::rust_analysis::{ModuleDepKind, ProcessProgram, SourceAnalysis, UnsafeKind};
 
 pub const RULE_CRATE_DEP: &str = "AA-RS-001";
 pub const RULE_MODULE_DEP: &str = "AA-RS-002";
@@ -37,6 +37,11 @@ pub const RULE_UNRESOLVED: &str = "AA-RS-008";
 /// Lane A drift, AA-RS-011 to module cycles.
 pub const RULE_UNUSED_EXCEPTION: &str = "AA-RS-012";
 pub const RULE_MODULE_CYCLE: &str = "AA-RS-011";
+/// External-process boundary violation (AA-F02).
+pub const RULE_PROCESS_BOUNDARY: &str = "AA-RS-014";
+/// Unresolved process spawn site (dynamic program name or unclassified use
+/// site). Never suppressible, like `AA-RS-008`.
+pub const RULE_PROCESS_UNRESOLVED: &str = "AA-RS-015";
 
 pub struct AnalysisInput<'a> {
     pub contract: &'a Contract,
@@ -65,6 +70,7 @@ pub fn check(input: &AnalysisInput<'_>) -> Vec<Diagnostic> {
     // key); the collision itself is still unresolvable identity (AA-RS-008).
     check_graph_identity(input, &mut diagnostics);
     check_module_cycles(input, &mut diagnostics);
+    check_process_policy(input, &mut diagnostics);
     let unused = unused_exceptions(&diagnostics, &input.contract.exceptions);
     let mut diagnostics = apply_exceptions(&diagnostics, &input.contract.exceptions);
     for exception in unused {
@@ -460,6 +466,7 @@ fn push_unresolved_edge(
     ));
     diagnostic.precision = Some(Precision::Unresolved);
     diagnostic.reason = Some("ambiguous-target-identity".to_string());
+    diagnostic.layer = layer_of_crate(input.contract, &edge.from_crate);
     diagnostic.hint = Some(
         "Disambiguate the dependency (unique package name/version per side) so resolution identity is exact."
             .to_string(),
@@ -533,6 +540,8 @@ fn check_unresolved(input: &AnalysisInput<'_>, out: &mut Vec<Diagnostic>) {
                 Precision::Unresolved
             });
             diagnostic.reason = Some(item.reason.clone());
+            diagnostic.layer = layer_of_crate(input.contract, crate_name);
+            diagnostic.obscured_module = item.module.clone();
             out.push(diagnostic);
         }
     }
@@ -571,11 +580,112 @@ fn check_graph_identity(input: &AnalysisInput<'_>, out: &mut Vec<Diagnostic>) {
         ));
         diagnostic.precision = Some(Precision::Unresolved);
         diagnostic.reason = Some("lib-name-collision".to_string());
+        diagnostic.layer = layer_of_crate(input.contract, &conflict.lib_name);
         diagnostic.hint = Some(
             "Rename one lib target (or package) so each workspace member has a unique lib name."
                 .to_string(),
         );
         out.push(diagnostic);
+    }
+}
+
+/// External-process boundary check (AA-F02): every detected
+/// `Command::new` site is classified by the layer of its use-site module.
+/// `denied_layers` wins over `allowed_layers`; an unclassified use site is a
+/// violation (fail-closed, it can never be assumed allowed). A static
+/// program name is checked against `allowed_executables` when declared. A
+/// dynamic/unresolvable program is reported separately as `AA-RS-015`
+/// (UNRESOLVED): the command name is never guessed.
+fn check_process_policy(input: &AnalysisInput<'_>, out: &mut Vec<Diagnostic>) {
+    let Some(policy) = &input.contract.rules.process_policy else {
+        return;
+    };
+    for (crate_name, analysis) in input.sources {
+        for spawn in &analysis.process_spawns {
+            let site_layer = layer_of_module(input.contract, &spawn.from_module);
+            let boundary = match site_layer.as_deref() {
+                None => Some(String::from(
+                    "use site matches no layer (fail-closed: an unclassified site is never allowed)",
+                )),
+                Some(layer) if policy.denied_layers.iter().any(|name| name == layer) => {
+                    Some(format!("layer '{layer}' is explicitly denied"))
+                }
+                Some(layer) if !policy.allowed_layers.iter().any(|name| name == layer) => {
+                    Some(format!("layer '{layer}' is not in allowed_layers"))
+                }
+                Some(_) => None,
+            };
+            let executable = match &spawn.program {
+                ProcessProgram::Static(program) => policy
+                    .allowed_executables
+                    .as_ref()
+                    .filter(|allowed| !allowed.iter().any(|name| name == program))
+                    .map(|_| format!("executable '{program}' is not in allowed_executables")),
+                ProcessProgram::Dynamic => None,
+            };
+            if let Some(detail) = boundary.or(executable) {
+                let mut diagnostic = Diagnostic::new(
+                    RULE_PROCESS_BOUNDARY,
+                    if policy.mode == "deny" {
+                        Severity::Error
+                    } else {
+                        Severity::Warning
+                    },
+                    format!(
+                        "process spawn '{}' is outside the declared boundary ({detail})",
+                        spawn.path
+                    ),
+                );
+                diagnostic.package = Some(crate_name.clone());
+                diagnostic.module = Some(spawn.from_module.clone());
+                diagnostic.file = Some(rel(input.workspace_root, &spawn.file));
+                diagnostic.line = Some(spawn.line);
+                diagnostic.column = Some(spawn.column);
+                diagnostic.contract_ref = Some("rules/process_policy".to_string());
+                diagnostic.evidence = Some(format!(
+                    "{} constructed in module '{}'",
+                    spawn.path, spawn.from_module
+                ));
+                diagnostic.layer = site_layer.clone();
+                diagnostic.hint = Some(
+                    "Move the spawn site into an allowed layer or update rules/process_policy with review."
+                        .to_string(),
+                );
+                out.push(diagnostic);
+            }
+            if matches!(spawn.program, ProcessProgram::Dynamic) {
+                let mut diagnostic = Diagnostic::new(
+                    RULE_PROCESS_UNRESOLVED,
+                    if input.strict {
+                        Severity::Error
+                    } else {
+                        Severity::Warning
+                    },
+                    format!(
+                        "process spawn '{}' has a dynamic program argument; the command name is not guessed and the site is not assumed allowed",
+                        spawn.path
+                    ),
+                );
+                diagnostic.package = Some(crate_name.clone());
+                diagnostic.module = Some(spawn.from_module.clone());
+                diagnostic.file = Some(rel(input.workspace_root, &spawn.file));
+                diagnostic.line = Some(spawn.line);
+                diagnostic.column = Some(spawn.column);
+                diagnostic.contract_ref = Some("rules/process_policy".to_string());
+                diagnostic.evidence = Some(
+                    "program argument is not a string literal (macro, variable, or call)"
+                        .to_string(),
+                );
+                diagnostic.precision = Some(Precision::Unresolved);
+                diagnostic.reason = Some("dynamic-process-program".to_string());
+                diagnostic.layer = site_layer;
+                diagnostic.hint = Some(
+                    "Use a literal program name or route the invocation through a reviewed, allowed helper."
+                        .to_string(),
+                );
+                out.push(diagnostic);
+            }
+        }
     }
 }
 
@@ -634,7 +744,7 @@ fn exception_matches(exception: &Exception, diagnostic: &Diagnostic) -> bool {
     if exception.rule_id != diagnostic.rule_id {
         return false;
     }
-    if diagnostic.rule_id == RULE_UNRESOLVED {
+    if diagnostic.rule_id == RULE_UNRESOLVED || diagnostic.rule_id == RULE_PROCESS_UNRESOLVED {
         return false;
     }
     if let Some(package) = &exception.package {
@@ -701,7 +811,11 @@ fn baseline_matches(entry: &BaselineEntry, diagnostic: &Diagnostic) -> bool {
     // Fail-closed like `exception_matches`: analysis gaps are never
     // suppressible, so baseline entries NEVER match unresolved diagnostics
     // on either side.
-    if entry.rule_id == RULE_UNRESOLVED || diagnostic.rule_id == RULE_UNRESOLVED {
+    if entry.rule_id == RULE_UNRESOLVED
+        || diagnostic.rule_id == RULE_UNRESOLVED
+        || entry.rule_id == RULE_PROCESS_UNRESOLVED
+        || diagnostic.rule_id == RULE_PROCESS_UNRESOLVED
+    {
         return false;
     }
     if entry.rule_id != diagnostic.rule_id {

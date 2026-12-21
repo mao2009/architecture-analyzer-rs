@@ -1,0 +1,9 @@
+{
+  "schema_version": 1,
+  "coverage": {
+    "complete": false,
+    "unresolved": 2,
+    "by_reason": { "glob-import": 2 },
+    "by_layer": { "glob": 2 }
+  }
+}

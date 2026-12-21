@@ -95,6 +95,38 @@
             }
           },
           "default": {}
+        },
+        "process_policy": {
+          "description": "External-process boundary. Absent = disabled. Spawn sites are classified by the layer of their use-site module; denied_layers wins over allowed_layers; an unclassified use site is never allowed. Dynamic program names are reported as unresolved, never guessed.",
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["allowed_layers"],
+          "properties": {
+            "allowed_layers": {
+              "description": "Layers whose modules may spawn external processes. Must be non-empty and name declared layers.",
+              "type": "array",
+              "minItems": 1,
+              "items": { "type": "string", "minLength": 1 }
+            },
+            "denied_layers": {
+              "description": "Layers that may never spawn, even if allowed. Must not overlap allowed_layers.",
+              "type": "array",
+              "items": { "type": "string", "minLength": 1 },
+              "default": []
+            },
+            "allowed_executables": {
+              "description": "If present, statically known program names must be listed here (non-empty).",
+              "type": ["array", "null"],
+              "minItems": 1,
+              "items": { "type": "string", "minLength": 1 }
+            },
+            "mode": {
+              "description": "Severity of boundary violations: deny = error, warn = warning.",
+              "type": "string",
+              "enum": ["deny", "warn"],
+              "default": "deny"
+            }
+          }
         }
       },
       "default": {}

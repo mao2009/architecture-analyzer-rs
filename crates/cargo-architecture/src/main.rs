@@ -68,6 +68,11 @@ enum Commands {
         /// Local file only; off by default.
         #[arg(long)]
         metrics_out: Option<PathBuf>,
+        /// Compare coverage against a stored coverage object (or a previous
+        /// json-report). Only valid with `--format json-report`; new
+        /// unresolved records are reported and fail the ratchet.
+        #[arg(long)]
+        coverage_baseline: Option<PathBuf>,
     },
     /// Explain the contract: layers, rules, and classification of crates.
     Explain {
@@ -123,7 +128,15 @@ fn run(cli: Cli) -> Result<ExitCode, String> {
             strict,
             ref head,
             ref metrics_out,
-        } => cmd_check(&cli, format, strict, head.clone(), metrics_out.clone()),
+            ref coverage_baseline,
+        } => cmd_check(
+            &cli,
+            format,
+            strict,
+            head.clone(),
+            metrics_out.clone(),
+            coverage_baseline.clone(),
+        ),
         Commands::Explain { format } => cmd_explain(&cli, format),
         Commands::Graph { format } => cmd_graph(&cli, format),
         Commands::Diff {
@@ -363,6 +376,8 @@ fn merge_source_analysis(
     into.api_usages.extend(from.api_usages);
     into.unsafe_usages.extend(from.unsafe_usages);
     into.unresolved.extend(from.unresolved);
+    into.process_spawns.extend(from.process_spawns);
+    into.raw_process_calls.extend(from.raw_process_calls);
     for (alias, original) in from.aliases {
         into.aliases.entry(alias).or_insert(original);
     }
@@ -417,6 +432,11 @@ fn merge_source_analysis(
     into.unresolved.sort_by(|a, b| {
         (&a.file, a.line, &a.reason, &a.detail).cmp(&(&b.file, b.line, &b.reason, &b.detail))
     });
+    into.process_spawns.sort_by(|a, b| {
+        (&a.file, a.line, a.column, &a.path).cmp(&(&b.file, b.line, b.column, &b.path))
+    });
+    into.raw_process_calls
+        .sort_by(|a, b| (&a.file, a.line, a.column).cmp(&(&b.file, b.line, b.column)));
     into.scoped_aliases.sort_by(|a, b| {
         (&a.scope_module, &a.alias, &a.original).cmp(&(&b.scope_module, &b.alias, &b.original))
     });
@@ -784,13 +804,36 @@ fn cmd_check(
     strict: bool,
     head: Option<String>,
     metrics_out: Option<PathBuf>,
+    coverage_baseline: Option<PathBuf>,
 ) -> Result<ExitCode, String> {
     let started = Instant::now();
     let loaded = load(cli)?;
     let run = analyze(&loaded, strict)?;
     let duration_ms = started.elapsed().as_millis() as u64;
+    // A stored coverage baseline only annotates the live counts; it never
+    // suppresses a diagnostic. Any increase is reported and fails the
+    // ratchet, so a baseline can never hide new unresolved records.
+    let coverage_diff = match coverage_baseline {
+        Some(path) => {
+            if !matches!(format, Format::JsonReport) {
+                return Err("--coverage-baseline requires --format json-report".to_string());
+            }
+            let text = std::fs::read_to_string(&path).map_err(|source| {
+                format!("cannot read coverage baseline {}: {source}", path.display())
+            })?;
+            let baseline = report::CoverageBaseline::from_json_str(&text)?;
+            Some(report::CoverageDiff::compare(&run.coverage, &baseline))
+        }
+        None => None,
+    };
+    let coverage_regressed = coverage_diff.as_ref().is_some_and(|diff| diff.regressed);
     let diagnostics = &run.diagnostics;
-    let exit_code = check_exit_code(diagnostics, strict);
+    let mut exit_code = check_exit_code(diagnostics, strict);
+    if coverage_regressed && exit_code == 0 {
+        // Ratchet failure: a legacy "clean" run becomes a violation, never a
+        // silent pass. Existing violation/error exit codes are preserved.
+        exit_code = 1;
+    }
     let has_errors = diagnostics
         .iter()
         .any(|diagnostic| diagnostic.severity == Severity::Error);
@@ -814,7 +857,7 @@ fn cmd_check(
     };
     let result = if no_target {
         CheckResult::NotEvaluated
-    } else if has_errors {
+    } else if has_errors || coverage_regressed {
         CheckResult::Fail
     } else {
         CheckResult::Pass
@@ -825,6 +868,9 @@ fn cmd_check(
     }
     if no_target {
         reasons.push("no workspace members to analyze".to_string());
+    }
+    if coverage_regressed {
+        reasons.push("coverage regressed versus the stored baseline".to_string());
     }
     if result == CheckResult::Fail {
         reasons.push(format!(
@@ -867,6 +913,7 @@ fn cmd_check(
         exit_code: i32::from(exit_code),
         duration_ms,
         files_analyzed: run.files_analyzed,
+        coverage_diff,
     };
 
     match format {

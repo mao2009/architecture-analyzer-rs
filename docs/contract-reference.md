@@ -66,6 +66,45 @@ Unknown fields at any level are rejected (fail-closed). `$`-prefixed keys are
 `{"mode": "deny" | "warn" | "allow"}` (default `warn`). Covers `unsafe` blocks,
 `unsafe fn`, and `unsafe impl`.
 
+### process_policy
+
+Optional external-process boundary. **Absent means disabled** (no process
+analysis at all). It is additive in schema version 1.
+
+```jsonc
+"process_policy": {
+  "allowed_layers": ["platform"],
+  "denied_layers": [],
+  "allowed_executables": ["cdrdao", "toc2cue"],
+  "mode": "deny"
+}
+```
+
+- Detection covers `std::process::Command` and `tokio::process::Command`
+  constructions: `Command::new(..)`, plain imports
+  (`use std::process::Command;`), `use ... as` aliases, and fully-qualified
+  paths. Each spawn site is classified by the layer of its **use-site
+  module**.
+- `denied_layers` wins over `allowed_layers`. A layer in neither list is
+  outside the boundary. An **unclassified use site fails closed**: it is
+  never assumed allowed (classify the crate/module into an allowed layer to
+  permit it).
+- `allowed_executables`, when present, must be non-empty and is checked only
+  against a **static string literal** program argument. A dynamic or
+  macro-built program name is reported as unresolved (`AA-RS-015`); the
+  command name is never guessed.
+- `mode`: `deny` (default) reports boundary violations as `AA-RS-014` errors;
+  `warn` reports them as warnings. `AA-RS-015` is always an `UNRESOLVED`
+  marker (error under `--strict`) and is never suppressible by an exception or
+  baseline.
+- Validation: every listed layer must exist, allow/deny must not overlap,
+  `allowed_layers` must be non-empty when the policy is present, and
+  executables must be non-empty strings.
+- **Syntactic only.** Macros can hide a spawn site; the existing
+  macro-expansion `AA-RS-008` markers keep such files non-clean under
+  `--strict`. Type aliases (`type C = Command`) are not resolved.
+
+
 ## unclassified
 
 `{"mode": "deny" | "warn" | "allow"}` (default `warn`). `deny` is recommended
@@ -76,3 +115,9 @@ once every crate and module is assigned.
 - `0` — check passed (warnings allowed).
 - `1` — architecture violations found.
 - `2` — bad contract, unreadable manifest, or `--strict` analysis gaps.
+
+`check --format json-report --coverage-baseline <file>` compares the live
+`coverage` object with a stored one (a bare coverage object or a previous
+json-report). New/resolved counts are reported per reason and per layer, and
+any increase fails the ratchet with exit 1. The baseline only annotates: it
+never suppresses a diagnostic, so it cannot hide an increase.

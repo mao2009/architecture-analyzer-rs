@@ -50,6 +50,15 @@ pub struct Diagnostic {
     /// byte-identical; it feeds the common report's `coverage.by_reason`.
     #[serde(default, skip_serializing)]
     pub reason: Option<String>,
+    /// Layer of the use site / owning crate, when the producing check knows
+    /// it. Internal only (never in legacy outputs): feeds the common
+    /// report's `coverage.by_layer`.
+    #[serde(default, skip_serializing)]
+    pub layer: Option<String>,
+    /// Module whose analysis is obscured (unresolved records only). Internal
+    /// only: feeds `coverage.by_module`.
+    #[serde(default, skip_serializing)]
+    pub obscured_module: Option<String>,
 }
 
 impl Diagnostic {
@@ -69,6 +78,8 @@ impl Diagnostic {
             precision: Some(Precision::Confirmed),
             hint: None,
             reason: None,
+            layer: None,
+            obscured_module: None,
         }
     }
 
@@ -196,6 +207,18 @@ pub const RULE_REGISTRY: &[RuleInfo] = &[
         default_severity: Severity::Warning,
         description: "The candidate contract weakens enforcement versus the trusted baseline (removed deny, widened allow, hollowed layer, added exception, regenerated baseline, disabled strict); error under --strict.",
     },
+    RuleInfo {
+        id: "AA-RS-014",
+        title: "Process spawn outside the allowed boundary",
+        default_severity: Severity::Error,
+        description: "A `Command::new` use site is in a layer the contract's process_policy does not allow (or explicitly denies), or names an executable outside allowed_executables.",
+    },
+    RuleInfo {
+        id: "AA-RS-015",
+        title: "Unresolved process spawn site",
+        default_severity: Severity::Warning,
+        description: "A process spawn site's program name or layer cannot be resolved; it is never guessed and never silently allowed (UNRESOLVED, error under --strict).",
+    },
 ];
 
 /// Look up canonical metadata for a rule ID.
@@ -220,7 +243,7 @@ mod tests {
     #[test]
     fn rule_registry_ids_are_unique_sorted_and_complete() {
         // R3 lane B: canonical registry must list exactly
-        // AA-RS-001-006,008-013 once each, sorted, with non-empty
+        // AA-RS-001-006,008-015 once each, sorted, with non-empty
         // title/description (AA-RS-007 stays unassigned).
         let ids: Vec<&str> = RULE_REGISTRY.iter().map(|rule| rule.id).collect();
         let mut sorted = ids.clone();
@@ -243,6 +266,8 @@ mod tests {
                 "AA-RS-011",
                 "AA-RS-012",
                 "AA-RS-013",
+                "AA-RS-014",
+                "AA-RS-015",
             ]
         );
         for rule in RULE_REGISTRY {

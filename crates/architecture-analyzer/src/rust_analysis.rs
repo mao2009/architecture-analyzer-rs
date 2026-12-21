@@ -95,6 +95,61 @@ pub struct UnresolvedUsage {
     pub line: u32,
     pub reason: String,
     pub detail: String,
+    /// Module whose analysis is obscured, when the producing pass knows it.
+    /// `None` for file/crate-level gaps (parse errors, build scripts, ...).
+    pub module: Option<String>,
+}
+
+impl UnresolvedUsage {
+    pub fn new(
+        file: impl Into<PathBuf>,
+        line: u32,
+        reason: impl Into<String>,
+        detail: impl Into<String>,
+        module: Option<String>,
+    ) -> Self {
+        Self {
+            file: file.into(),
+            line,
+            reason: reason.into(),
+            detail: detail.into(),
+            module,
+        }
+    }
+}
+
+/// Static information about a process program argument: never guessed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ProcessProgram {
+    /// A string literal, recorded verbatim.
+    Static(String),
+    /// A macro, variable, call, or any non-literal expression. The command
+    /// name is unknown to this analysis and must not be inferred.
+    Dynamic,
+}
+
+/// One detected external-process construction site (`Command::new`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProcessSpawn {
+    /// Resolved constructor path (`std::process::Command::new` or
+    /// `tokio::process::Command::new`).
+    pub path: String,
+    /// Use-site module (layer classification input).
+    pub from_module: String,
+    pub file: PathBuf,
+    pub line: u32,
+    pub column: u32,
+    pub program: ProcessProgram,
+}
+
+/// Intermediate record: a `.new(...)` call site with its program argument,
+/// joined with resolved API paths in [`collect_process_spawns`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RawProcessCall {
+    pub file: PathBuf,
+    pub line: u32,
+    pub column: u32,
+    pub program: ProcessProgram,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -105,6 +160,10 @@ pub struct SourceAnalysis {
     pub api_usages: Vec<ApiUsage>,
     pub unsafe_usages: Vec<UnsafeUsage>,
     pub unresolved: Vec<UnresolvedUsage>,
+    /// Resolved external-process construction sites (`Command::new`).
+    pub process_spawns: Vec<ProcessSpawn>,
+    /// Intermediate `.new(...)` call records used to classify process spawns.
+    pub raw_process_calls: Vec<RawProcessCall>,
     /// `use original as alias` renames seen anywhere in the crate, applied
     /// textually to call/type paths (`alias::Item` -> `original::Item`).
     /// Legacy crate-global view (kept for compatibility); resolution uses
@@ -193,6 +252,7 @@ pub fn analyze_crate_sources(
                     line: 0,
                     reason: "walk-error".to_string(),
                     detail: format!("directory walk failed: {error} (fail-closed in strict mode)"),
+                    module: None,
                 });
                 continue;
             }
@@ -213,6 +273,7 @@ pub fn analyze_crate_sources(
                 line: 0,
                 reason: "symlink-skipped".to_string(),
                 detail: "symlinked source file is not followed and was not analyzed".to_string(),
+                module: None,
             });
             continue;
         }
@@ -244,6 +305,7 @@ pub fn analyze_crate_sources(
                 reason: "parse-error".to_string(),
                 detail: "file could not be parsed by syn; skipped (fail-closed in strict mode)"
                     .to_string(),
+                module: None,
             });
             // Return a dummy error converted below; push unresolved and continue.
             SourceAnalysisError::Io {
@@ -297,6 +359,11 @@ pub fn analyze_crate_sources(
     // resolved to CONFIRMED here.
     resolve_reexports(&mut analysis);
 
+    // Join resolved API paths with recorded `.new(..)` call sites: only real
+    // `std::process::Command` / `tokio::process::Command` constructors become
+    // process spawn sites. Aliases are already applied above.
+    collect_process_spawns(&mut analysis);
+
     // Names used as `module::Name` may invisibly come through a glob
     // re-export of that module; glob-uses of a re-exporting module
     // invisibly pull re-exported names in. Both stay UNRESOLVED
@@ -322,6 +389,7 @@ pub fn analyze_crate_sources(
             reason: "build-script".to_string(),
             detail: "build.rs generates code at compile time; generated items are not analyzed (fail-closed in strict mode)"
                 .to_string(),
+            module: None,
         });
     }
 
@@ -396,6 +464,7 @@ impl<'a> FileVisitor<'a> {
             reason: "cfg-gated".to_string(),
             detail: "item is #[cfg]-gated; all branches analyzed as written, gating not resolved"
                 .to_string(),
+            module: Some(self.current_module()),
         });
     }
 
@@ -410,6 +479,7 @@ impl<'a> FileVisitor<'a> {
                 reason: "include-macro".to_string(),
                 detail: "`include!` pulls in out-of-tree code; not analyzed (UNSUPPORTED)"
                     .to_string(),
+                module: Some(self.current_module()),
             });
         } else if !is_benign_macro(name) {
             self.analysis.unresolved.push(UnresolvedUsage {
@@ -419,6 +489,7 @@ impl<'a> FileVisitor<'a> {
                 detail: format!(
                     "macro invocation `{name}!` is not expanded; dependencies inside are unresolved"
                 ),
+                module: Some(self.current_module()),
             });
         }
     }
@@ -743,6 +814,7 @@ impl<'a> Visit<'_> for FileVisitor<'a> {
                 reason: "cfg-gated".to_string(),
                 detail: "file has a #![cfg(..)] gate; all branches analyzed as written, gating not resolved"
                     .to_string(),
+                module: Some(self.current_module()),
             });
         }
         syn::visit::visit_file(self, node);
@@ -769,7 +841,7 @@ impl<'a> Visit<'_> for FileVisitor<'a> {
         // not evaluated (best effort): any `path =` inside is flagged.
         let has_path_attr = has_path_attr(&node.attrs);
         self.analysis.module_dependencies.push(ModuleDependency {
-            from_module: parent,
+            from_module: parent.clone(),
             to_module: child.clone(),
             file: self.file.clone(),
             line,
@@ -782,6 +854,7 @@ impl<'a> Visit<'_> for FileVisitor<'a> {
                 line,
                 reason: "path-attribute".to_string(),
                 detail: format!("module '{child}' uses #[path]; file layout is non-standard"),
+                module: Some(parent.clone()),
             });
             // Layout-override declarations are already flagged above, so
             // the `missing-module-file` check exempts them.
@@ -839,6 +912,7 @@ impl<'a> Visit<'_> for FileVisitor<'a> {
                 reason: "super-at-root".to_string(),
                 detail: "`super::` at the crate root has no parent module; target unresolved"
                     .to_string(),
+                module: Some(self.current_module()),
             });
         }
         let mut is_glob = false;
@@ -961,6 +1035,7 @@ impl<'a> Visit<'_> for FileVisitor<'a> {
                 line,
                 reason: "glob-import".to_string(),
                 detail: "use of `*` glob import; exact targets are unresolved".to_string(),
+                module: Some(current.clone()),
             });
         }
         // Glob edges are inventoried for the `glob-reexport` post-pass: a
@@ -998,6 +1073,25 @@ impl<'a> Visit<'_> for FileVisitor<'a> {
             let text = path_to_string(&path.path);
             let (line, column) = line_of(path.path.span());
             let from_module = self.current_module();
+            // Record every `.new(..)` call with its first argument so a later
+            // pass can join it with the resolved API path and classify real
+            // process spawns. The program name is only ever the literal text
+            // or `Dynamic`; it is never inferred.
+            if path
+                .path
+                .segments
+                .last()
+                .is_some_and(|segment| segment.ident == "new")
+            {
+                if let Some(first) = node.args.first() {
+                    self.analysis.raw_process_calls.push(RawProcessCall {
+                        file: self.file.clone(),
+                        line,
+                        column,
+                        program: classify_program(first),
+                    });
+                }
+            }
             self.analysis.api_usages.push(ApiUsage {
                 path: text,
                 from_module,
@@ -1381,6 +1475,7 @@ fn apply_scoped_aliases(analysis: &mut SourceAnalysis) {
             detail: format!(
                 "alias '{alias}' in module '{scope}' binds to multiple targets; uses left unresolved"
             ),
+            module: Some(scope.clone()),
         });
     }
     let rewrite_scoped =
@@ -1438,6 +1533,7 @@ fn apply_scoped_aliases(analysis: &mut SourceAnalysis) {
             detail: format!(
                 "alias '{alias}' in module '{scope}' shares its name with a local value binding; call sites may resolve to the binding (approximate, fail-closed in strict mode)"
             ),
+            module: Some(scope),
         });
     }
     for dep in &mut analysis.module_dependencies {
@@ -1695,6 +1791,7 @@ fn resolve_reexports(analysis: &mut SourceAnalysis) {
             line,
             reason: "ambiguous-reexport".to_string(),
             detail: format!("re-export '{key}' resolves to multiple targets; use left unresolved"),
+            module: Some(key.clone()),
         });
     }
     // Mark cyclic use sites UNRESOLVED and emit cycle markers.
@@ -1718,6 +1815,7 @@ fn resolve_reexports(analysis: &mut SourceAnalysis) {
             detail: format!(
                 "re-export chain for '{key}' is cyclic; resolution stopped (fail-closed)"
             ),
+            module: Some(key.clone()),
         });
     }
 }
@@ -1891,6 +1989,7 @@ fn check_glob_reexports(analysis: &mut SourceAnalysis) {
             reason: "glob-reexport".to_string(),
             detail: "use may resolve through a glob re-export; exact origin is unenumerable (fail-closed in strict mode)"
                 .to_string(),
+            module: None,
         });
     }
 }
@@ -1931,6 +2030,7 @@ fn check_undeclared_externals(analysis: &mut SourceAnalysis, crate_name: &str, c
             detail: format!(
                 "use of external crate '{head}' which the manifest never declares; target is unresolvable (fail-closed in strict mode)"
             ),
+            module: None,
         });
     }
 }
@@ -2115,6 +2215,7 @@ fn check_missing_module_files(analysis: &mut SourceAnalysis) {
             detail: format!(
                 "module '{module}' is declared but no matching source file was found; its body was not analyzed (fail-closed in strict mode)"
             ),
+            module: Some(module),
         });
     }
 }
@@ -2156,6 +2257,119 @@ fn collect_pat_idents(pat: &syn::Pat, out: &mut Vec<String>) {
         syn::Pat::Wild(_) | syn::Pat::Lit(_) | syn::Pat::Range(_) | syn::Pat::Path(_) => {}
         _ => {}
     }
+}
+
+/// Classify the program argument of `Command::new(..)`: only a string
+/// literal yields a static name; every other expression (macro, variable,
+/// call, reference) is dynamic. The command name is never inferred.
+fn classify_program(expr: &syn::Expr) -> ProcessProgram {
+    match expr {
+        syn::Expr::Lit(syn::ExprLit {
+            lit: syn::Lit::Str(value),
+            ..
+        }) => ProcessProgram::Static(value.value()),
+        _ => ProcessProgram::Dynamic,
+    }
+}
+
+fn normalize_process_path(path: &str) -> &str {
+    path.strip_prefix("::").unwrap_or(path)
+}
+
+fn is_process_command_new(path: &str) -> bool {
+    matches!(
+        path,
+        "std::process::Command::new" | "tokio::process::Command::new"
+    )
+}
+
+/// Resolve recorded `.new(..)` call sites against the alias/reexport-resolved
+/// API paths and the module's plain `use` imports. A site is a process spawn
+/// only when its resolved path is a `std`/`tokio` `Command::new`; its program
+/// argument comes from the raw record (or `Dynamic`, fail-closed, if that
+/// record is somehow absent).
+fn collect_process_spawns(analysis: &mut SourceAnalysis) {
+    // Plain imports (`use std::process::Command;`) bind a bare name without
+    // creating an alias. Record leaf -> origin for process-related imports so
+    // `Command::new` is resolved exactly like an explicit alias. Ambiguous
+    // bindings are left unresolved (never guessed).
+    let mut bindings: std::collections::BTreeMap<
+        (String, String),
+        std::collections::BTreeSet<String>,
+    > = std::collections::BTreeMap::new();
+    for usage in &analysis.api_usages {
+        if usage.is_call {
+            continue;
+        }
+        let path = normalize_process_path(&usage.path);
+        if !(path == "std::process"
+            || path.starts_with("std::process::")
+            || path == "tokio::process"
+            || path.starts_with("tokio::process::"))
+        {
+            continue;
+        }
+        if let Some(leaf) = path.rsplit("::").next() {
+            bindings
+                .entry((usage.from_module.clone(), leaf.to_string()))
+                .or_default()
+                .insert(path.to_string());
+        }
+    }
+    let resolve = |usage: &ApiUsage| -> Option<String> {
+        let path = normalize_process_path(&usage.path);
+        if is_process_command_new(path) {
+            return Some(path.to_string());
+        }
+        let (first, rest) = path.split_once("::").unwrap_or((path, ""));
+        let originals = bindings.get(&(usage.from_module.clone(), first.to_string()))?;
+        if originals.len() != 1 {
+            return None;
+        }
+        let original = originals.iter().next()?;
+        let full = if rest.is_empty() {
+            original.clone()
+        } else {
+            format!("{original}::{rest}")
+        };
+        is_process_command_new(&full).then_some(full)
+    };
+    let mut seen: std::collections::BTreeSet<(PathBuf, u32, u32)> =
+        std::collections::BTreeSet::new();
+    let mut spawns: Vec<ProcessSpawn> = Vec::new();
+    for usage in &analysis.api_usages {
+        if !usage.is_call {
+            continue;
+        }
+        let Some(path) = resolve(usage) else {
+            continue;
+        };
+        // Re-export resolution can add a second entry at the same location;
+        // one spawn site is reported once.
+        if !seen.insert((usage.file.clone(), usage.line, usage.column)) {
+            continue;
+        }
+        let program = analysis
+            .raw_process_calls
+            .iter()
+            .find(|raw| {
+                raw.file == usage.file && raw.line == usage.line && raw.column == usage.column
+            })
+            .map(|raw| raw.program.clone())
+            .unwrap_or(ProcessProgram::Dynamic);
+        spawns.push(ProcessSpawn {
+            path,
+            from_module: usage.from_module.clone(),
+            file: usage.file.clone(),
+            line: usage.line,
+            column: usage.column,
+            program,
+        });
+    }
+    spawns.sort_by(|a, b| {
+        (&a.file, a.line, a.column, &a.path).cmp(&(&b.file, b.line, b.column, &b.path))
+    });
+    analysis.process_spawns = spawns;
 }
 
 fn path_to_string(path: &syn::Path) -> String {
@@ -2250,6 +2464,64 @@ mod tests {
             "{analysis:?}"
         );
         assert_eq!(analysis.unresolved.len(), 1, "{analysis:?}");
+    }
+
+    #[test]
+    fn process_command_detection_covers_tokio_and_never_guesses_program() {
+        let analysis = analyze_snippet(
+            "demo",
+            "lib.rs",
+            "fn f(p: &str) {
+                let _ = tokio::process::Command::new(\"cdrdao\").output();
+                let _ = std::process::Command::new(p).output();
+                let _ = std::process::Command::new(concat!(\"toc\", \"2cue\")).output();
+            }\n",
+        );
+        assert_eq!(analysis.process_spawns.len(), 3, "{analysis:?}");
+        assert!(analysis.process_spawns.iter().any(|spawn| {
+            spawn.path == "tokio::process::Command::new"
+                && spawn.program == ProcessProgram::Static("cdrdao".to_string())
+        }));
+        assert!(analysis.process_spawns.iter().any(|spawn| {
+            spawn.path == "std::process::Command::new" && spawn.program == ProcessProgram::Dynamic
+        }));
+        // A macro-built program name is dynamic, never expanded/guessed.
+        assert_eq!(
+            analysis
+                .process_spawns
+                .iter()
+                .filter(|spawn| spawn.program == ProcessProgram::Dynamic)
+                .count(),
+            2,
+            "{analysis:?}"
+        );
+    }
+
+    #[test]
+    fn process_command_plain_import_is_resolved_and_ambiguity_is_not_guessed() {
+        let analysis = analyze_snippet(
+            "demo",
+            "lib.rs",
+            "use std::process::Command;\nfn f() { let _ = Command::new(\"x\"); }\n",
+        );
+        assert_eq!(analysis.process_spawns.len(), 1, "{analysis:?}");
+        assert_eq!(
+            analysis.process_spawns[0].path,
+            "std::process::Command::new"
+        );
+        assert_eq!(
+            analysis.process_spawns[0].program,
+            ProcessProgram::Static("x".to_string())
+        );
+
+        // Two different `Command` origins in one module: ambiguous, so the
+        // path is left unresolved instead of guessing one.
+        let analysis = analyze_snippet(
+            "demo",
+            "lib.rs",
+            "use std::process::Command;\nuse tokio::process::Command;\nfn f() { let _ = Command::new(\"x\"); }\n",
+        );
+        assert!(analysis.process_spawns.is_empty(), "{analysis:?}");
     }
 
     #[test]

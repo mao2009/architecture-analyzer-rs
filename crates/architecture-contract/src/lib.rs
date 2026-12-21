@@ -93,6 +93,9 @@ pub struct Rules {
     pub allowed_external_crates: Option<Vec<String>>,
     #[serde(default)]
     pub unsafe_policy: UnsafePolicy,
+    /// External-process boundary. Absent = disabled (no process findings).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub process_policy: Option<ProcessPolicy>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -125,6 +128,32 @@ pub struct UnsafePolicy {
 
 fn default_unsafe_mode() -> String {
     "warn".to_string()
+}
+
+/// Declarative boundary for external-process spawn sites
+/// (`std::process::Command` / `tokio::process::Command`).
+///
+/// A spawn site is classified by the layer of its use site. `denied_layers`
+/// wins over `allowed_layers`. `allowed_executables`, when present, further
+/// restricts statically known program names. `mode` controls the severity of
+/// boundary violations (`deny` = Error, `warn` = Warning); dynamic or
+/// otherwise unresolvable spawn sites are always reported as `AA-RS-015`
+/// (UNRESOLVED), never guessed.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct ProcessPolicy {
+    #[serde(default)]
+    pub allowed_layers: Vec<String>,
+    #[serde(default)]
+    pub denied_layers: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub allowed_executables: Option<Vec<String>>,
+    #[serde(default = "default_process_mode")]
+    pub mode: String,
+}
+
+fn default_process_mode() -> String {
+    "deny".to_string()
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -266,6 +295,7 @@ impl Contract {
                 )));
             }
         }
+        self.validate_process_policy(&names)?;
         match self.unclassified.mode.as_str() {
             "deny" | "warn" | "allow" => {}
             other => {
@@ -292,6 +322,65 @@ impl Contract {
         // Lane D (R2): exceptions validate in their own region below.
         // Existing checks above are unchanged.
         self.validate_exceptions()?;
+        Ok(())
+    }
+
+    /// Validate `rules.process_policy` (AA-F02): every referenced layer must
+    /// exist, allow/deny must not overlap (deny wins, but an overlap is dead
+    /// config), an enabled policy needs at least one allowed layer, and an
+    /// executable allow-list, when present, must be non-empty.
+    fn validate_process_policy(
+        &self,
+        names: &std::collections::HashSet<String>,
+    ) -> Result<(), ContractError> {
+        let Some(policy) = &self.rules.process_policy else {
+            return Ok(());
+        };
+        match policy.mode.as_str() {
+            "deny" | "warn" => {}
+            other => {
+                return Err(ContractError::Invalid(format!(
+                    "unknown process policy mode '{other}' (expected deny|warn)"
+                )));
+            }
+        }
+        if policy.allowed_layers.is_empty() {
+            return Err(ContractError::Invalid(
+                "process policy requires at least one allowed layer".to_string(),
+            ));
+        }
+        for layer in policy
+            .allowed_layers
+            .iter()
+            .chain(policy.denied_layers.iter())
+        {
+            if !names.contains(layer) {
+                return Err(ContractError::Invalid(format!(
+                    "process policy references unknown layer '{layer}'"
+                )));
+            }
+        }
+        for layer in &policy.denied_layers {
+            if policy.allowed_layers.contains(layer) {
+                return Err(ContractError::Invalid(format!(
+                    "process policy layer '{layer}' is both allowed and denied"
+                )));
+            }
+        }
+        if let Some(executables) = &policy.allowed_executables {
+            if executables.is_empty() {
+                return Err(ContractError::Invalid(
+                    "process policy allowed_executables must not be empty when present".to_string(),
+                ));
+            }
+            for executable in executables {
+                if executable.trim().is_empty() {
+                    return Err(ContractError::Invalid(
+                        "process policy allowed_executables contains an empty name".to_string(),
+                    ));
+                }
+            }
+        }
         Ok(())
     }
 
@@ -529,8 +618,8 @@ pub const BASELINE_VERSION: u32 = 1;
 
 /// Rule IDs that `exceptions[].rule_id` may name. Unknown IDs are rejected
 /// at load (fail-closed) so typos cannot silently become dead config.
-/// `AA-RS-008` is listed as known but rejected separately: gaps are never
-/// suppressible, so such an exception could never match.
+/// `AA-RS-008` and `AA-RS-015` are listed as known but rejected separately:
+/// gaps are never suppressible, so such an exception could never match.
 pub const KNOWN_RULE_IDS: &[&str] = &[
     "AA-RS-001",
     "AA-RS-002",
@@ -544,6 +633,8 @@ pub const KNOWN_RULE_IDS: &[&str] = &[
     "AA-RS-011",
     "AA-RS-012",
     "AA-RS-013",
+    "AA-RS-014",
+    "AA-RS-015",
 ];
 
 /// A per-occurrence exception: suppresses one exact finding. Every field but
@@ -664,7 +755,7 @@ impl Contract {
                     "exception with empty rule_id is not allowed".to_string(),
                 ));
             }
-            if exception.rule_id == "AA-RS-008" {
+            if exception.rule_id == "AA-RS-008" || exception.rule_id == "AA-RS-015" {
                 return Err(ContractError::Invalid(format!(
                     "exception for '{}' is not allowed: analysis gaps are never suppressible",
                     exception.rule_id
@@ -777,9 +868,9 @@ mod lane_d_tests {
 
     #[test]
     fn accepts_known_rule_ids_including_drift_lints() {
-        // Known set: AA-RS-001/002/003/004/005/006/008/009/010/011/012/013.
-        // AA-RS-008 is rejected separately (never suppressible), so it is
-        // absent here; every other known ID must load.
+        // Known set: AA-RS-001/002/003/004/005/006/008/009/010/011/012/013/014/015.
+        // AA-RS-008 and AA-RS-015 are rejected separately (never suppressible),
+        // so they are absent here; every other known ID must load.
         for rule in [
             "AA-RS-001",
             "AA-RS-002",
@@ -792,6 +883,7 @@ mod lane_d_tests {
             "AA-RS-011",
             "AA-RS-012",
             "AA-RS-013",
+            "AA-RS-014",
         ] {
             let text = format!(
                 r#"{{
@@ -806,6 +898,79 @@ mod lane_d_tests {
                 "known rule {rule} must be accepted"
             );
         }
+    }
+
+    fn process_contract(process: &str) -> String {
+        format!(
+            r#"{{
+                "schema_version": 1,
+                "layers": [
+                    {{"name": "platform", "crates": ["fx_platform"]}},
+                    {{"name": "app", "crates": ["fx_app"]}}
+                ],
+                "rules": {{"unsafe_policy": {{"mode": "warn"}}, "process_policy": {process}}}
+            }}"#
+        )
+    }
+
+    #[test]
+    fn accepts_valid_process_policy() {
+        let contract = Contract::from_json_str(&process_contract(
+            r#"{"allowed_layers": ["platform"], "denied_layers": ["app"], "allowed_executables": ["cdrdao"], "mode": "deny"}"#,
+        ))
+        .unwrap();
+        assert!(contract.rules.process_policy.is_some());
+        // Absent policy = disabled.
+        let plain = Contract::from_json_str(
+            r#"{"schema_version": 1, "layers": [{"name": "a", "crates": ["fx_a"]}], "rules": {"unsafe_policy": {"mode": "warn"}}}"#,
+        )
+        .unwrap();
+        assert!(plain.rules.process_policy.is_none());
+    }
+
+    #[test]
+    fn rejects_invalid_process_policies() {
+        // unknown layer
+        assert!(
+            Contract::from_json_str(&process_contract(r#"{"allowed_layers": ["void"]}"#)).is_err()
+        );
+        // allow/deny overlap
+        assert!(Contract::from_json_str(&process_contract(
+            r#"{"allowed_layers": ["platform"], "denied_layers": ["platform"]}"#
+        ))
+        .is_err());
+        // empty allowed_layers with policy enabled
+        assert!(Contract::from_json_str(&process_contract(
+            r#"{"allowed_layers": [], "denied_layers": ["app"]}"#
+        ))
+        .is_err());
+        // empty executable
+        assert!(Contract::from_json_str(&process_contract(
+            r#"{"allowed_layers": ["platform"], "allowed_executables": [""]}"#
+        ))
+        .is_err());
+        // empty executable list
+        assert!(Contract::from_json_str(&process_contract(
+            r#"{"allowed_layers": ["platform"], "allowed_executables": []}"#
+        ))
+        .is_err());
+        // unknown mode
+        assert!(Contract::from_json_str(&process_contract(
+            r#"{"allowed_layers": ["platform"], "mode": "allow"}"#
+        ))
+        .is_err());
+    }
+
+    #[test]
+    fn rejects_aa_rs_015_exception_fail_closed() {
+        let text = r#"{
+            "schema_version": 1,
+            "layers": [{"name": "a", "crates": ["fx_a"]}],
+            "rules": {"unsafe_policy": {"mode": "warn"}},
+            "exceptions": [{"rule_id": "AA-RS-015", "reason": "dynamic spawn"}]
+        }"#;
+        let err = Contract::from_json_str(text).unwrap_err().to_string();
+        assert!(err.contains("AA-RS-015"), "{err}");
     }
 
     #[test]

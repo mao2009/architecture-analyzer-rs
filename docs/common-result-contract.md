@@ -42,7 +42,10 @@ The envelope model lives in
     "unresolved": 0,
     "unsupported": 0,
     "important_unresolved": 0,
-    "by_reason": {}
+    "by_reason": {},
+    "by_layer": {},
+    "by_package": {},
+    "by_module": {}
   },
   "summary": { "diagnostics": 0, "errors": 0, "warnings": 0, "notes": 0 },
   "diagnostics": [ /* normalized common shape, see below */ ],
@@ -143,12 +146,17 @@ The coverage unit is one **workspace member crate** (`details.unit`).
   error aborts the run (exit 2), so a member is never silently skipped.
 - `skipped_targets` / `not_applicable_targets`: 0 for `check` today; they are
   reported explicitly so a future partial run cannot hide a skip.
-- `unresolved`: `AA-RS-008` diagnostics with `UNRESOLVED` precision.
+- `unresolved`: `AA-RS-008` and `AA-RS-015` diagnostics with `UNRESOLVED`
+  precision.
 - `unsupported`: `AA-RS-008` diagnostics with `UNSUPPORTED` precision
   (e.g. `include!` out-of-tree code).
-- `by_reason`: observed `AA-RS-008` reason token -> count
-  (`macro-expansion`, `cfg-gated`, `glob-import`, `lib-name-collision`, ...).
-  Only observed reasons appear.
+- `by_reason`: observed unresolved reason token -> count
+  (`macro-expansion`, `cfg-gated`, `glob-import`, `lib-name-collision`,
+  `dynamic-process-program`, ...). Only observed reasons appear.
+- `by_layer` / `by_package` / `by_module`: the same records attributed to
+  the layer of their use site / owning crate (`unclassified` when no layer
+  matches), the owning package, and the obscured module when the producing
+  pass knows it. Real data only.
 - `complete`: true only when `unresolved == 0` and `unsupported == 0`.
   "PASS but incomplete" is legal and visible.
 - `important_unresolved`: the subset of unresolved records that obscures a
@@ -160,9 +168,18 @@ The coverage unit is one **workspace member crate** (`details.unit`).
     of a declared `allow`/`deny` rule, or to which a banned API can apply, or
     while the contract declares external-crate allow/deny lists (any hidden
     edge could be governed); or
-  - the owning crate is unclassified and `unclassified.mode != "allow"`.
+  - the owning crate is unclassified and `unclassified.mode != "allow"`,
+    or a `process_policy` is enabled (an unclassified spawn site fails
+    closed); or
+  - it is a dynamic process spawn (`dynamic-process-program`).
   - Unknown origin counts as important (fail-closed). `UNSUPPORTED` records
     are counted separately and are not part of this count.
+
+`check --format json-report --coverage-baseline <file>` compares the live
+coverage to a stored coverage object (or a previous report). The comparison
+is reported in `coverage_diff` (`new`/`resolved` per reason and layer,
+`regressed`); an increase sets the outcome to `FAIL` and the exit code to 1.
+The baseline never suppresses a diagnostic, so it cannot hide an increase.
 
 No percentage is ever computed or emitted.
 

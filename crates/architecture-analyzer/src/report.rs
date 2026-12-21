@@ -13,7 +13,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::cargo_graph::CrateGraph;
 use crate::diagnostic::{Diagnostic, Precision, Severity};
-use crate::rules::RULE_UNRESOLVED;
+use crate::rules::{RULE_PROCESS_UNRESOLVED, RULE_UNRESOLVED};
 use crate::rust_analysis::SourceAnalysis;
 
 /// Envelope schema version. Unknown versions are rejected by the gate.
@@ -122,6 +122,117 @@ pub struct Coverage {
     pub unsupported: u64,
     pub important_unresolved: u64,
     pub by_reason: BTreeMap<String, u64>,
+    /// Unresolved records attributed to the layer of their use site / owning
+    /// crate (`unclassified` when no layer matches). Real data only.
+    #[serde(default)]
+    pub by_layer: BTreeMap<String, u64>,
+    /// Unresolved records attributed to their owning package.
+    #[serde(default)]
+    pub by_package: BTreeMap<String, u64>,
+    /// Unresolved records attributed to the obscured module, when known.
+    #[serde(default)]
+    pub by_module: BTreeMap<String, u64>,
+}
+
+/// Stored coverage counts used for a ratchet comparison. Accepts either a
+/// bare coverage object or a full `json-report` envelope (its `coverage`
+/// member). Only `by_reason`/`by_layer` participate; other fields are
+/// ignored, so a full report can be passed directly.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CoverageBaseline {
+    #[serde(default)]
+    pub by_reason: BTreeMap<String, u64>,
+    #[serde(default)]
+    pub by_layer: BTreeMap<String, u64>,
+}
+
+impl CoverageBaseline {
+    pub fn from_json_str(text: &str) -> Result<Self, String> {
+        let value: serde_json::Value = serde_json::from_str(text)
+            .map_err(|source| format!("invalid coverage baseline JSON: {source}"))?;
+        let object = value.get("coverage").unwrap_or(&value);
+        let by_reason = parse_count_map(object.get("by_reason"))?;
+        let by_layer = parse_count_map(object.get("by_layer"))?;
+        Ok(Self {
+            by_reason,
+            by_layer,
+        })
+    }
+}
+
+fn parse_count_map(value: Option<&serde_json::Value>) -> Result<BTreeMap<String, u64>, String> {
+    match value {
+        None | Some(serde_json::Value::Null) => Ok(BTreeMap::new()),
+        Some(value) => serde_json::from_value(value.clone())
+            .map_err(|source| format!("coverage baseline count map is invalid: {source}")),
+    }
+}
+
+/// New/resolved counts versus a stored coverage baseline, per reason and
+/// per layer. Only increases are `new`; only decreases are `resolved`, so a
+/// baseline can never make an increase invisible.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CoverageDelta {
+    #[serde(default)]
+    pub by_reason: BTreeMap<String, u64>,
+    #[serde(default)]
+    pub by_layer: BTreeMap<String, u64>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CoverageDiff {
+    #[serde(default)]
+    pub new: CoverageDelta,
+    #[serde(default)]
+    pub resolved: CoverageDelta,
+    /// True when any count increased: the ratchet must fail.
+    #[serde(default)]
+    pub regressed: bool,
+}
+
+impl CoverageDiff {
+    pub fn compare(current: &Coverage, baseline: &CoverageBaseline) -> Self {
+        let (new_by_reason, resolved_by_reason) =
+            compare_counts(&current.by_reason, &baseline.by_reason);
+        let (new_by_layer, resolved_by_layer) =
+            compare_counts(&current.by_layer, &baseline.by_layer);
+        let new = CoverageDelta {
+            by_reason: new_by_reason,
+            by_layer: new_by_layer,
+        };
+        let resolved = CoverageDelta {
+            by_reason: resolved_by_reason,
+            by_layer: resolved_by_layer,
+        };
+        let regressed = !new.by_reason.is_empty() || !new.by_layer.is_empty();
+        Self {
+            new,
+            resolved,
+            regressed,
+        }
+    }
+}
+
+fn compare_counts(
+    current: &BTreeMap<String, u64>,
+    baseline: &BTreeMap<String, u64>,
+) -> (BTreeMap<String, u64>, BTreeMap<String, u64>) {
+    let mut new = BTreeMap::new();
+    let mut resolved = BTreeMap::new();
+    for (key, current) in current {
+        let base = baseline.get(key).copied().unwrap_or(0);
+        if *current > base {
+            new.insert(key.clone(), current - base);
+        } else if base > *current {
+            resolved.insert(key.clone(), base - current);
+        }
+    }
+    for (key, base) in baseline {
+        if !current.contains_key(key) && *base > 0 {
+            resolved.insert(key.clone(), *base);
+        }
+    }
+    (new, resolved)
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -214,6 +325,11 @@ pub struct AnalysisReport {
     pub metrics: Option<Metrics>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub details: Option<Details>,
+    /// Present only with `--coverage-baseline`: new/resolved unresolved
+    /// records versus a stored coverage object. A baseline never suppresses
+    /// anything; it only annotates the live counts.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub coverage_diff: Option<CoverageDiff>,
 }
 
 /// One JSONL adoption record appended by `--metrics-out` (off by default).
@@ -250,6 +366,7 @@ pub struct ReportInput<'a> {
     pub exit_code: i32,
     pub duration_ms: u64,
     pub files_analyzed: u64,
+    pub coverage_diff: Option<CoverageDiff>,
 }
 
 impl ReportInput<'_> {
@@ -288,6 +405,7 @@ impl ReportInput<'_> {
             details: Some(Details {
                 unit: COVERAGE_UNIT.to_string(),
             }),
+            coverage_diff: self.coverage_diff.clone(),
         }
     }
 
@@ -371,11 +489,28 @@ impl CoverageInput<'_> {
             ..Coverage::default()
         };
         for diagnostic in self.diagnostics {
-            if diagnostic.rule_id != RULE_UNRESOLVED {
+            if diagnostic.rule_id != RULE_UNRESOLVED
+                && diagnostic.rule_id != RULE_PROCESS_UNRESOLVED
+            {
                 continue;
             }
             if let Some(reason) = &diagnostic.reason {
                 *coverage.by_reason.entry(reason.clone()).or_insert(0) += 1;
+            }
+            *coverage
+                .by_layer
+                .entry(
+                    diagnostic
+                        .layer
+                        .clone()
+                        .unwrap_or_else(|| "unclassified".to_string()),
+                )
+                .or_insert(0) += 1;
+            if let Some(package) = &diagnostic.package {
+                *coverage.by_package.entry(package.clone()).or_insert(0) += 1;
+            }
+            if let Some(module) = &diagnostic.obscured_module {
+                *coverage.by_module.entry(module.clone()).or_insert(0) += 1;
             }
             match diagnostic.precision {
                 Some(Precision::Unsupported) => coverage.unsupported += 1,
@@ -399,30 +534,32 @@ impl CoverageInput<'_> {
 /// important when it obscures evaluation of a declared contract boundary:
 ///
 /// - graph-identity gaps (`lib-name-collision`, `ambiguous-target-identity`)
-///   always are: a crate dependency or external-crate decision cannot be
-///   evaluated for that edge; or
+///   and dynamic process spawns (`dynamic-process-program`) always are: a
+///   crate dependency, external-crate, or process-boundary decision cannot
+///   be evaluated for that edge/site; or
 /// - it is a source-analysis gap and the owning crate's layer appears on
 ///   either side of a declared `allow`/`deny` rule, or a banned API can apply
 ///   to that layer, or the contract declares external-crate allow/deny lists
-///   (any hidden edge could be governed by them); or
+///   (any hidden edge could be governed by them), or `process_policy`
+///   governs that layer (a hidden spawn site could be); or
 /// - the owning crate is unclassified and `unclassified.mode != "allow"`
-///   (the gap could hide an unclassified subject).
-///
-/// Records with an unknown origin are important (fail-closed). Unsupported
-/// records (`include!`) are counted separately and are not part of this
-/// count.
+///   (the gap could hide an unclassified subject), or a `process_policy` is
+///   enabled (an unclassified spawn site fails closed).
 fn important_unresolved(diagnostic: &Diagnostic, contract: &Contract) -> bool {
     let Some(reason) = diagnostic.reason.as_deref() else {
         return true;
     };
-    if matches!(reason, "lib-name-collision" | "ambiguous-target-identity") {
+    if matches!(
+        reason,
+        "lib-name-collision" | "ambiguous-target-identity" | "dynamic-process-program"
+    ) {
         return true;
     }
     let Some(crate_name) = diagnostic.package.as_deref() else {
         return true;
     };
     let Some(layer) = contract.classify_crate(crate_name) else {
-        return contract.unclassified.mode != "allow";
+        return contract.unclassified.mode != "allow" || contract.rules.process_policy.is_some();
     };
     let layer = layer.name.as_str();
     let governs_edge = contract
@@ -438,7 +575,15 @@ fn important_unresolved(diagnostic: &Diagnostic, contract: &Contract) -> bool {
         .any(|api| api.layers.is_empty() || api.layers.iter().any(|name| name == layer));
     let governs_external = !contract.rules.denied_external_crates.is_empty()
         || contract.rules.allowed_external_crates.is_some();
-    governs_edge || governs_api || governs_external
+    let governs_process = contract
+        .rules
+        .process_policy
+        .as_ref()
+        .is_some_and(|policy| {
+            policy.allowed_layers.iter().any(|name| name == layer)
+                || policy.denied_layers.iter().any(|name| name == layer)
+        });
+    governs_edge || governs_api || governs_external || governs_process
 }
 
 /// Distinct source files the analysis touched (module/dependency/API/unsafe
@@ -647,6 +792,87 @@ mod tests {
     }
 
     #[test]
+    fn coverage_attributes_by_layer_package_and_module() {
+        let contract = contract(
+            r#"{
+                "schema_version": 1,
+                "layers": [{"name": "app", "crates": ["fx_app"]}],
+                "rules": {"allow": [{"from": "app", "to": "app"}], "unsafe_policy": {"mode": "warn"}}
+            }"#,
+        );
+        let graph = graph_with_member();
+        let sources = BTreeMap::new();
+        let mut gap = unresolved_diagnostic("macro-expansion");
+        gap.layer = Some("app".to_string());
+        gap.obscured_module = Some("fx_app::inner".to_string());
+        let mut process = unresolved_diagnostic("dynamic-process-program");
+        process.rule_id = RULE_PROCESS_UNRESOLVED.to_string();
+        process.layer = Some("app".to_string());
+        // No layer attributed: still reported, under the honest label.
+        let unattributed = unresolved_diagnostic("cfg-gated");
+        let diagnostics = vec![gap, process, unattributed];
+        let coverage = CoverageInput {
+            contract: &contract,
+            graph: &graph,
+            sources: &sources,
+            diagnostics: &diagnostics,
+        }
+        .aggregate();
+        assert_eq!(coverage.unresolved, 3);
+        assert_eq!(coverage.by_layer.get("app"), Some(&2));
+        assert_eq!(coverage.by_layer.get("unclassified"), Some(&1));
+        assert_eq!(coverage.by_package.get("fx_app"), Some(&3));
+        assert_eq!(coverage.by_module.get("fx_app::inner"), Some(&1));
+        assert_eq!(coverage.important_unresolved, 3);
+    }
+
+    #[test]
+    fn coverage_diff_reports_new_resolved_and_unchanged() {
+        let coverage = Coverage {
+            by_reason: BTreeMap::from([
+                ("glob-import".to_string(), 2),
+                ("macro-expansion".to_string(), 1),
+            ]),
+            by_layer: BTreeMap::from([("app".to_string(), 2), ("core".to_string(), 1)]),
+            ..Coverage::default()
+        };
+        // Unchanged: neither new nor resolved.
+        let baseline = CoverageBaseline {
+            by_reason: coverage.by_reason.clone(),
+            by_layer: coverage.by_layer.clone(),
+        };
+        let diff = CoverageDiff::compare(&coverage, &baseline);
+        assert!(!diff.regressed);
+        assert!(diff.new.by_reason.is_empty() && diff.resolved.by_reason.is_empty());
+
+        // Any increase is new (a lower baseline can never hide it), and a
+        // reason absent from the baseline counts from zero.
+        let baseline = CoverageBaseline {
+            by_reason: BTreeMap::from([("glob-import".to_string(), 1)]),
+            by_layer: BTreeMap::from([("app".to_string(), 2)]),
+        };
+        let diff = CoverageDiff::compare(&coverage, &baseline);
+        assert!(diff.regressed);
+        assert_eq!(diff.new.by_reason.get("glob-import"), Some(&1));
+        assert_eq!(diff.new.by_reason.get("macro-expansion"), Some(&1));
+        assert_eq!(diff.new.by_layer.get("core"), Some(&1));
+        assert!(diff.resolved.by_reason.is_empty());
+
+        // Higher stored counts are resolved, not regressed.
+        let baseline = CoverageBaseline {
+            by_reason: BTreeMap::from([
+                ("glob-import".to_string(), 3),
+                ("macro-expansion".to_string(), 1),
+            ]),
+            by_layer: BTreeMap::from([("app".to_string(), 2), ("core".to_string(), 2)]),
+        };
+        let diff = CoverageDiff::compare(&coverage, &baseline);
+        assert!(!diff.regressed);
+        assert_eq!(diff.resolved.by_reason.get("glob-import"), Some(&1));
+        assert_eq!(diff.resolved.by_layer.get("core"), Some(&1));
+    }
+
+    #[test]
     fn report_builder_derives_summary_metrics_and_record() {
         let mut error = Diagnostic::new("AA-RS-001", Severity::Error, "e");
         error.precision = Some(Precision::Confirmed);
@@ -678,6 +904,7 @@ mod tests {
             exit_code: 1,
             duration_ms: 5,
             files_analyzed: 3,
+            coverage_diff: None,
         };
         let report = input.build();
         assert_eq!(report.schema_version, REPORT_SCHEMA_VERSION);
@@ -724,6 +951,7 @@ mod tests {
             exit_code: 0,
             duration_ms: 0,
             files_analyzed: 0,
+            coverage_diff: None,
         };
         let report = input.build();
         assert_eq!(report.outcome, Outcome::Skip);

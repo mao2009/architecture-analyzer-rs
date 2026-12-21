@@ -62,6 +62,7 @@ cargo architecture init     # writes architecture.contract.json
 cargo architecture check    # exit 0 clean, 1 violations, 2 config/analysis error
 cargo architecture check --strict  # unresolved analysis becomes an error
 cargo architecture check --format json-report  # common CI envelope (additive)
+cargo architecture check --format json-report --coverage-baseline coverage.json  # ratchet unresolved counts
 ```
 
 `json-report` keeps the same exit codes but adds an explicit `outcome`,
@@ -109,6 +110,8 @@ Machine-readable schema: [schemas/architecture-contract.schema.json](schemas/arc
 | AA-RS-011 | Module dependency cycle | error |
 | AA-RS-012 | Unused exception (dead exception) | warning (error under `--strict`) |
 | AA-RS-013 | Contract tampering (weakened rules) | warning (error under `--strict`) |
+| AA-RS-014 | Process spawn outside the allowed boundary | error (`warn` policy mode: warning) |
+| AA-RS-015 | Unresolved process spawn (dynamic program/unclassified site) | warning (error under `--strict`) |
 
 Canonical titles, severities, and descriptions live in
 `crates/architecture-analyzer/src/diagnostic.rs` (`RULE_REGISTRY`); SARIF

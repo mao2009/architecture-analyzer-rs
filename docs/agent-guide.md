@@ -43,6 +43,23 @@ The `json-report` envelope keeps the same exit codes but adds an explicit
 `outcome` and `coverage` so a gate can distinguish "clean" from "clean but
 incomplete". See [common-result-contract.md](common-result-contract.md).
 
+Coverage is attributed from real records only: `by_reason`, `by_layer`,
+`by_package`, and `by_module`. `important_unresolved` counts gaps that obscure
+a declared boundary (dependency rule, banned API, external-crate list, or a
+process policy). `check --format json-report --coverage-baseline <file>`
+compares against a stored coverage object and reports new/resolved counts; any
+increase fails the ratchet (exit 1) and is never hidden by the baseline.
+
+## External-process boundary
+
+`rules.process_policy` declares which layers may construct
+`std::process::Command` / `tokio::process::Command`. Boundary violations are
+`AA-RS-014`; dynamic program names and unclassifiable sites are `AA-RS-015`
+(UNRESOLVED, never guessed, never suppressible). Detection is syntactic:
+macros can hide a spawn, and the existing `AA-RS-008` macro markers keep such
+files non-clean under `--strict`. See
+[contract-reference.md](contract-reference.md#process_policy).
+
 ## Reading SARIF output
 
 `check --format sarif` prints one SARIF 2.1.0 document to stdout:
@@ -52,7 +69,8 @@ incomplete". See [common-result-contract.md](common-result-contract.md).
   `ruleDescriptors` — one descriptor per implemented rule ID
   (`AA-RS-001`, `AA-RS-002`, `AA-RS-003`, `AA-RS-004`, `AA-RS-005`,
   `AA-RS-006`, `AA-RS-008`, `AA-RS-009`, `AA-RS-010`, `AA-RS-011`,
-  `AA-RS-012`, `AA-RS-013`; generated from the canonical `RULE_REGISTRY` in
+  `AA-RS-012`, `AA-RS-013`, `AA-RS-014`, `AA-RS-015`; generated from the
+  canonical `RULE_REGISTRY` in
   `crates/architecture-analyzer/src/diagnostic.rs`), each with `id`,
   `name`, `shortDescription`, `defaultConfiguration.level`, and `helpUri`.
 - `runs[0].results` holds one entry per finding, in deterministic order:

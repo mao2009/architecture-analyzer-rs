@@ -21,6 +21,7 @@ two implementations are never confused.
 | (explicitly no coverage) | AA-RS-006 unsafe policy | EXTEND (C# documents no `unsafe` coverage; Rust adds deny/warn/allow) |
 | (explicitly no coverage) | AA-RS-005 external crates | EXTEND (allow/deny lists for third-party crates) |
 | operational config | AA-RS-008 unresolved analysis | ADAPT (C# generated-code skipping → Rust macro/`include!`/glob tracking + `--strict` fail-closed) |
+| (no C# equivalent) | AA-RS-014 process boundary, AA-RS-015 unresolved process | EXTEND (declarative external-process boundary over `std`/`tokio` `Command`; C# has no process policy) |
 | `schemaVersion` 1–5 (int, optional) | `schema_version: 1` (int, required) | ADAPT (same concept, integer versioning kept; `snake_case` per Rust convention) |
 | `exceptions[]` (v5) | — | DEFER (requires justification review workflow) |
 
