@@ -5,9 +5,11 @@ pub mod contract_diff;
 pub mod diagnostic;
 pub mod drift;
 pub mod output;
+pub mod report;
 pub mod rules;
 pub mod rust_analysis;
 
+pub use architecture_contract::sha256;
 pub use architecture_contract::Contract;
 
 use std::path::{Component, Path, PathBuf};

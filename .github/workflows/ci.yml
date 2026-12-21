@@ -154,3 +154,12 @@ jobs:
             rustc --edition 2021 --test tests/$t.rs -o /tmp/harness-$t
             /tmp/harness-$t
           done
+  analyzer-gate:
+    # Common CI gate (COMMON-F06/F07): stdlib-only Python, no network.
+    # The gate itself is provisional in-repo tooling (a shared repository
+    # needs an Owner ruling, Issue #68).
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: analyzer gate unit tests
+        run: python3 -m unittest discover -s tools/analyzer-gate/tests -v

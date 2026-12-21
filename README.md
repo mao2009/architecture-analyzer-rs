@@ -61,7 +61,12 @@ Or start a contract in your own workspace:
 cargo architecture init     # writes architecture.contract.json
 cargo architecture check    # exit 0 clean, 1 violations, 2 config/analysis error
 cargo architecture check --strict  # unresolved analysis becomes an error
+cargo architecture check --format json-report  # common CI envelope (additive)
 ```
+
+`json-report` keeps the same exit codes but adds an explicit `outcome`,
+`coverage`, HEAD evidence, and the contract digest for cross-analyzer CI
+gates. See [docs/common-result-contract.md](docs/common-result-contract.md).
 
 ## Contract file
 
@@ -116,6 +121,7 @@ crates/architecture-contract  contract model, validation (no workspace deps)
 crates/architecture-analyzer   cargo graph + syn analysis + rules + output
 crates/cargo-architecture     `cargo architecture` CLI (wiring only, no analysis logic)
 schemas/                      JSON Schema for the contract file
+tools/analyzer-gate/          common CI gate (Python stdlib) + unit tests
 examples/quickstart           minimal runnable sample
 tests/fixtures/               synthetic workspaces used by integration tests
 docs/                         rule mapping, limitations, references

@@ -81,8 +81,10 @@ silently dropped (no baseline-to-pass, no blanket allows).
 
 ## Residual (release Blocker)
 
-After R4/b, `check --strict` on this repo reports **5 findings** (all
-`cfg-limit`, findings 1–5) and exits **2**. This is the expected,
+After R4/b, `check --strict` on this repo reported **5 findings** (all
+`cfg-limit`, findings 1–5) and exited **2**; Issue #68 later added two
+`#[cfg(test)]` modules, so the current count is 7 (see the final Residual
+section). This is the expected,
 safety-preserving state: strict exits 0 only when zero gaps remain, and
 closing the `#[cfg(test)]` residuals would require either a blanket
 exclusion (prohibited weakening) or per-site engine work owned by other
@@ -90,7 +92,7 @@ lanes. Do not baseline, allow, or exclude these to force exit 0.
 
 ## R5-A investigation (issue #44, AA-R5-05): per-finding analysis
 
-Lane A investigated each of the 5 residuals individually (cfg syntax,
+Lane A investigated each of the five R4/b residuals individually (cfg syntax,
 gated target, whether gated code is analyzed, module/use/API/unsafe/macro
 impact, known-cfg vs complete-analysis). Method: `syn` structural parsing
 of each site plus CLI-level reproduction fixtures
@@ -137,7 +139,7 @@ Rejected (prohibited) resolutions, each with the reason it stays rejected:
   elsewhere (contract weakening); guarded by the ban-fires-inside-gate test.
 - blanket marker deletion / self-check-only exceptions / baselining to
   pass — silence instead of analysis; the premise test
-  (`repo_strict_residuals_are_exactly_the_five_cfg_test_gates`) fails on
+  (`repo_strict_residuals_are_exactly_the_inventoried_cfg_test_gates`) fails on
   any added, removed, or moved residual instead.
 - evaluating the gate from `cargo metadata` / `Cargo.toml` features /
   `rustc --print cfg` — single-target info, not all-config proof.
@@ -160,12 +162,15 @@ non-clean.
 
 ## Residual (release Blocker, confirmed by R5-A)
 
-After R5-A, `check --strict` on this repo still reports **5 findings**
-(all `cfg-limit`, findings 1–5) and exits **2**. R5-A resolved none of
-the five: every candidate resolution weakens the check (blanket/test-only
-treatment) or reasons from single-target info. Strict exit 0 requires a
-future, safety-preserving per-predicate resolution owned by no current
-lane; until then the residuals are documented here, inventoried in
-`tests/strict_selfcheck.rs`, and pinned by
-`tests/strict_selfcheck_ext.rs::repo_strict_residuals_are_exactly_the_five_cfg_test_gates`.
+After R5-A and Issue #68, `check --strict` on this repo reports **7
+findings** (all `cfg-limit`) and exits **2**. R5-A resolved none of the
+original five, and Issue #68 added two more `#[cfg(test)]` unit-test
+modules (`crates/architecture-analyzer/src/report.rs`,
+`crates/architecture-contract/src/sha256.rs`) with the same
+flagged-but-analyzed shape. Every candidate resolution weakens the check
+(blanket/test-only treatment) or reasons from single-target info. Strict
+exit 0 requires a future, safety-preserving per-predicate resolution owned
+by no current lane; until then the residuals are documented here,
+inventoried in `tests/strict_selfcheck.rs`, and pinned by
+`tests/strict_selfcheck_ext.rs::repo_strict_residuals_are_exactly_the_inventoried_cfg_test_gates`.
 Do not baseline, allow, or exclude these to force exit 0.

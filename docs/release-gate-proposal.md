@@ -28,16 +28,16 @@ Net decision: **exclude exactly one candidate — self `--strict` exit 0
 ## Why self `--strict` exit 0 is excluded
 
 After R4/b and the R5-A investigation the self `--strict` run reports
-exactly 5 findings (all `cfg-limit`: `#[cfg(test)]` unit-test-module gates
-in `diagnostic.rs`, `rules.rs`, `rust_analysis.rs`, and twice in
-contract `lib.rs`) and exits 2. R5-A proved per finding that the gated code
+exactly 7 findings (all `cfg-limit`: `#[cfg(test)]` unit-test-module gates
+in `diagnostic.rs`, `rules.rs`, `rust_analysis.rs`, `report.rs`, and twice
+in contract `lib.rs`, plus `sha256.rs`) and exits 2. R5-A proved per finding that the gated code
 is analyzed as written in every impact dimension, so the gate itself stays
 unresolved fail-closed: single-target cfg knowledge is never all-config
 proof. Every candidate resolution weakens the check and is prohibited —
 blanket `#[cfg(test)]` exclusion, marker deletion, self-check-only
 exceptions, baselining to pass, or mutating sources to silence the check
 (`docs/strict-selfcheck.md`; locked by `tests/strict_selfcheck.rs` and
-`tests/strict_selfcheck_ext.rs::repo_strict_residuals_are_exactly_the_five_cfg_test_gates`).
+`tests/strict_selfcheck_ext.rs::repo_strict_residuals_are_exactly_the_inventoried_cfg_test_gates`).
 
 Gating release on self `--strict` exit 0 would therefore force a choice
 between shipping nothing (the gate is red by design) and weakening the

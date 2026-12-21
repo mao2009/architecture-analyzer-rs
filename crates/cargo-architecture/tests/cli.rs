@@ -757,3 +757,941 @@ fn r4_diff_missing_files_exit_two() {
     ]);
     assert_eq!(code, 2, "{stderr}");
 }
+
+// --- Issue #68: common result envelope, HEAD evidence, adoption metrics. ---
+// The envelope is additive: legacy formats and exit codes are asserted
+// unchanged alongside it.
+
+fn json_report(name: &str, extra: &[&str]) -> (i32, serde_json::Value) {
+    let mut args = vec!["--format", "json-report"];
+    args.extend_from_slice(extra);
+    let (code, stdout, stderr) = check(name, &args);
+    let value: serde_json::Value = serde_json::from_str(&stdout).unwrap_or_else(|error| {
+        panic!("json-report must be valid JSON: {error}\nstdout: {stdout}\nstderr: {stderr}")
+    });
+    (code, value)
+}
+
+fn assert_sha256_field(value: &serde_json::Value) -> &str {
+    let digest = value.as_str().unwrap_or_default();
+    let hex = digest
+        .strip_prefix("sha256:")
+        .unwrap_or_else(|| panic!("digest must start with sha256:, got {digest:?}"));
+    assert_eq!(hex.len(), 64, "digest hex must be 64 chars: {digest:?}");
+    assert!(
+        hex.chars()
+            .all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase()),
+        "digest must be lowercase hex: {digest:?}"
+    );
+    digest
+}
+
+#[test]
+fn json_report_envelope_shape_on_clean_fixture() {
+    let (code, report) = json_report("clean", &[]);
+    assert_eq!(code, 0, "{report}");
+    assert_eq!(report["schema_version"], 1);
+    assert_eq!(report["tool"]["name"], "cargo-architecture");
+    assert_eq!(report["command"], "check");
+    assert_eq!(report["outcome"], "PASS");
+    assert_eq!(report["status"]["state"], "executed");
+    assert_eq!(report["status"]["result"], "pass");
+    assert_eq!(report["exit_code"], 0);
+    // During development the enclosing repository may be dirty; HEAD
+    // evidence is then deliberately withheld (`head-dirty`). When present it
+    // must be a full SHA.
+    if let Some(resolved) = report["head"]["resolved"].as_str() {
+        assert_eq!(report["head"]["requested"], "HEAD");
+        assert_eq!(resolved.len(), 40, "resolved HEAD must be a full SHA");
+        assert!(resolved.chars().all(|c| c.is_ascii_hexdigit()));
+    } else {
+        assert!(
+            report["status"]["reason"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("head-dirty"),
+            "{}",
+            report["status"]
+        );
+    }
+    assert_sha256_field(&report["contract"]["digest"]);
+    assert_eq!(report["contract"]["source"], "explicit");
+    assert!(report["coverage"]["analyzed_targets"].as_u64().unwrap() >= 1);
+    assert!(report["coverage"]["by_reason"].is_object());
+    assert!(report["diagnostics"].is_array());
+    assert!(report["duration_ms"].is_u64());
+    let metrics = &report["metrics"];
+    for key in [
+        "duration_ms",
+        "diagnostics_total",
+        "by_rule",
+        "by_severity",
+        "unresolved_count",
+        "files_analyzed",
+    ] {
+        assert!(metrics.get(key).is_some(), "metrics.{key} missing");
+    }
+    // No invented percentage anywhere in coverage.
+    let coverage = report["coverage"].to_string();
+    assert!(!coverage.contains('%'), "{coverage}");
+}
+
+#[test]
+fn json_report_default_contract_source_is_candidate() {
+    let root = fixture("clean");
+    let manifest = root.join("Cargo.toml");
+    let (code, stdout, stderr) = run(&[
+        "check",
+        "--manifest-path",
+        manifest.to_str().unwrap(),
+        "--format",
+        "json-report",
+    ]);
+    assert_eq!(code, 0, "{stderr}");
+    let report: serde_json::Value = serde_json::from_str(&stdout).unwrap();
+    assert_eq!(report["contract"]["source"], "candidate");
+}
+
+#[test]
+fn json_report_violation_is_fail_and_keeps_exit_one() {
+    let (code, report) = json_report("banned-crate-dep", &[]);
+    assert_eq!(code, 1, "legacy exit code must not change");
+    assert_eq!(report["outcome"], "FAIL");
+    assert_eq!(report["status"]["state"], "executed");
+    assert_eq!(report["status"]["result"], "fail");
+    assert_eq!(report["exit_code"], 1);
+    assert!(report["summary"]["errors"].as_u64().unwrap() >= 1);
+    assert!(report["metrics"]["by_rule"].get("AA-RS-001").is_some());
+}
+
+#[test]
+fn json_report_unresolved_is_pass_but_incomplete() {
+    // Non-strict behavior is unchanged (exit 0), but coverage must say the
+    // run was incomplete so a gate can decide.
+    let (code, report) = json_report("unresolved", &[]);
+    assert_eq!(code, 0);
+    assert_eq!(report["outcome"], "PASS");
+    assert_eq!(report["coverage"]["complete"], false);
+    assert_eq!(report["coverage"]["unresolved"], 1);
+    assert_eq!(report["coverage"]["by_reason"]["glob-import"], 1);
+}
+
+#[test]
+fn legacy_json_has_no_reason_field() {
+    // Diagnostic.reason is internal: the legacy bare array stays identical.
+    let (code, stdout, _) = check("unresolved", &["--format", "json"]);
+    assert_eq!(code, 0);
+    let items: serde_json::Value = serde_json::from_str(&stdout).unwrap();
+    for item in items.as_array().unwrap() {
+        assert!(
+            item.get("reason").is_none(),
+            "legacy JSON must not gain a reason field: {item}"
+        );
+    }
+}
+
+#[test]
+fn json_report_head_evidence_null_never_fabricated() {
+    // An explicit unresolved --head is rejected (exit 2) and still never
+    // fabricates a SHA.
+    let (code, report) = json_report("clean", &["--head", "does-not-exist"]);
+    assert_eq!(code, 2, "an explicit unresolved --head is rejected");
+    assert_eq!(report["outcome"], "ERROR");
+    assert!(report["head"]["requested"].is_null());
+    assert!(report["head"]["resolved"].is_null());
+    assert!(
+        report["status"]["reason"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("head-unresolved"),
+        "{}",
+        report["status"]
+    );
+
+    // Non-git copy, default path: no git metadata, both fields null, exit 0.
+    let dir = temp_copy_of_fixture("clean", "head-nogit");
+    let (code, stdout, _) = check_at(&dir, &["--format", "json-report"]);
+    assert_eq!(code, 0);
+    let report: serde_json::Value = serde_json::from_str(&stdout).unwrap();
+    assert!(report["head"]["requested"].is_null());
+    assert!(report["head"]["resolved"].is_null());
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
+fn json_report_contract_digest_tracks_exact_file_bytes() {
+    let dir = temp_copy_of_fixture("clean", "digest");
+    let contract = dir.join("architecture.contract.json");
+    let (_, before, _) = check_at(&dir, &["--format", "json-report"]);
+    let before: serde_json::Value = serde_json::from_str(&before).unwrap();
+    let first = before["contract"]["digest"].as_str().unwrap().to_string();
+    assert_sha256_field(&before["contract"]["digest"]);
+
+    // A whitespace-only edit changes the bytes (and therefore the digest)
+    // even though the parsed contract is identical.
+    let mut text = std::fs::read_to_string(&contract).unwrap();
+    text.push('\n');
+    std::fs::write(&contract, text).unwrap();
+    let (_, after, _) = check_at(&dir, &["--format", "json-report"]);
+    let after: serde_json::Value = serde_json::from_str(&after).unwrap();
+    let second = after["contract"]["digest"].as_str().unwrap().to_string();
+    assert_ne!(
+        first, second,
+        "digest must cover exact bytes, not semantics"
+    );
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+/// First available Python interpreter, if any. The common gate is Python;
+/// the cross-boundary test skips on hosts without one instead of failing.
+fn python_interpreter() -> Option<&'static str> {
+    ["python3", "python"].into_iter().find(|candidate| {
+        Command::new(candidate)
+            .arg("--version")
+            .output()
+            .map(|output| output.status.success())
+            .unwrap_or(false)
+    })
+}
+
+#[test]
+fn error_envelope_from_the_binary_is_accepted_by_the_common_gate() {
+    // F1 cross-boundary guard: the *real* Rust envelope (here an ERROR run
+    // with `result: "not-evaluated"`) must satisfy the Python gate's
+    // vocabulary. A snake_case `not_evaluated` would be rejected there.
+    let Some(python) = python_interpreter() else {
+        eprintln!("skipping cross-boundary gate test: no Python interpreter");
+        return;
+    };
+    let dir = temp_copy_of_fixture("clean", "error-envelope");
+    let contract = dir.join("architecture.contract.json");
+    std::fs::write(&contract, "{ not valid json").unwrap();
+
+    let (code, stdout, stderr) = check_at(&dir, &["--format", "json-report"]);
+    assert_eq!(code, 2, "{stderr}");
+    let envelope: serde_json::Value =
+        serde_json::from_str(&stdout).expect("json-report must emit an ERROR envelope");
+    assert_eq!(envelope["outcome"], "ERROR");
+    assert_eq!(envelope["status"]["state"], "error");
+    assert_eq!(envelope["status"]["result"], "not-evaluated");
+    assert_eq!(envelope["exit_code"], 2);
+    assert!(
+        envelope["status"]["reason"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("invalid contract"),
+        "{}",
+        envelope["status"]
+    );
+
+    // Legacy formats stay unchanged on the same failure: stderr only.
+    let (legacy_code, legacy_stdout, _) = check_at(&dir, &["--format", "json"]);
+    assert_eq!(legacy_code, 2);
+    assert!(
+        legacy_stdout.trim().is_empty(),
+        "legacy formats must not gain an envelope: {legacy_stdout}"
+    );
+
+    let envelope_path = dir.join("envelope.json");
+    std::fs::write(&envelope_path, &stdout).unwrap();
+    let config_path = dir.join("gate.json");
+    let config = serde_json::json!({
+        "schema_version": 1,
+        "expected_head": serde_json::Value::Null,
+        "analyzers": [{
+            "id": "cargo-architecture",
+            "result": envelope_path.to_str().unwrap(),
+            "required": false,
+            "allow_skip": false,
+            "trusted_contract_digest": serde_json::Value::Null,
+            "max_important_unresolved": 0
+        }]
+    });
+    std::fs::write(&config_path, serde_json::to_string_pretty(&config).unwrap()).unwrap();
+    let gate =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tools/analyzer-gate/analyzer_gate.py");
+    let output = Command::new(python)
+        .arg(&gate)
+        .arg("--config")
+        .arg(&config_path)
+        .output()
+        .expect("python gate runs");
+    let gate_stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        output.status.success(),
+        "gate must accept the real ERROR envelope: {gate_stdout}\n{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let gate_report: serde_json::Value = serde_json::from_str(&gate_stdout).unwrap();
+    assert_eq!(gate_report["outcome"], "PASS");
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
+fn metrics_out_appends_one_jsonl_record_per_run_and_is_off_by_default() {
+    let dir = std::env::temp_dir().join(format!(
+        "aa-rs-metrics-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let off_dir = dir.join("off-by-default");
+    std::fs::create_dir_all(&off_dir).unwrap();
+    // A git workspace keeps the HEAD record meaningful regardless of whether
+    // the enclosing repository is dirty during development.
+    let workspace = init_git_workspace("metrics-head");
+
+    // Off by default: a run without the flag creates no JSONL file at all.
+    let (code, _, _) = check_at(&workspace, &[]);
+    assert_eq!(code, 0);
+    let jsonl_files: Vec<_> = std::fs::read_dir(&off_dir)
+        .unwrap()
+        .filter_map(|entry| entry.ok())
+        .filter(|entry| entry.path().extension().is_some_and(|ext| ext == "jsonl"))
+        .collect();
+    assert!(
+        jsonl_files.is_empty(),
+        "--metrics-out must be off by default, found {jsonl_files:?}"
+    );
+
+    // With the flag: one appended record per run.
+    let log = off_dir.join("metrics.jsonl");
+    let log_s = log.to_str().unwrap().to_string();
+    for _ in 0..2 {
+        let (code, _, stderr) = check_at(&workspace, &["--metrics-out", &log_s]);
+        assert_eq!(code, 0, "{stderr}");
+    }
+    assert!(log.exists(), "--metrics-out must create the log file");
+    let lines: Vec<String> = std::fs::read_to_string(&log)
+        .unwrap()
+        .lines()
+        .map(str::to_string)
+        .collect();
+    assert_eq!(lines.len(), 2, "one record per run, appended");
+    for line in &lines {
+        let record: serde_json::Value = serde_json::from_str(line).unwrap();
+        assert_eq!(record["outcome"], "PASS");
+        assert_eq!(record["exit_code"], 0);
+        assert_sha256_field(&record["contract_digest"]);
+        assert!(record["head"]["resolved"].as_str().unwrap().len() == 40);
+        assert!(record["diagnostics_total"].is_u64());
+        assert!(record["by_rule"].is_object());
+        assert!(record["by_severity"].is_object());
+        assert!(record["unresolved_count"].is_u64());
+        assert!(record["files_analyzed"].is_u64());
+        assert!(record["duration_ms"].is_u64());
+        assert!(record["timestamp_unix_ms"].is_u64());
+    }
+    std::fs::remove_dir_all(&workspace).ok();
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
+fn json_report_is_rejected_outside_check() {
+    let root = fixture("clean");
+    let manifest = root.join("Cargo.toml");
+    let manifest = manifest.to_str().unwrap();
+    for command in ["explain", "graph"] {
+        let (code, _, stderr) = run(&[
+            command,
+            "--manifest-path",
+            manifest,
+            "--format",
+            "json-report",
+        ]);
+        assert_eq!(code, 2, "{command}: {stderr}");
+    }
+    let contract = root.join("architecture.contract.json");
+    let (code, _, stderr) = run(&[
+        "diff",
+        "--trusted",
+        contract.to_str().unwrap(),
+        "--candidate",
+        contract.to_str().unwrap(),
+        "--format",
+        "json-report",
+    ]);
+    assert_eq!(code, 2, "{stderr}");
+}
+
+// --- PR #69 / Issue #68: explicit `--head` must describe the analyzed tree. ---
+
+fn unique_temp_dir(tag: &str) -> PathBuf {
+    let dir = std::env::temp_dir().join(format!(
+        "aa-rs-{tag}-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+fn write_head_fixture(root: &Path) {
+    std::fs::create_dir_all(root.join("app/src")).unwrap();
+    std::fs::write(
+        root.join("Cargo.toml"),
+        "[workspace]\nmembers = [\"app\"]\n",
+    )
+    .unwrap();
+    std::fs::write(
+        root.join("architecture.contract.json"),
+        r#"{
+  "schema_version": 1,
+  "layers": [{ "name": "app", "crates": ["fx_app"] }],
+  "rules": { "unsafe_policy": { "mode": "warn" } },
+  "unclassified": { "mode": "allow" }
+}
+"#,
+    )
+    .unwrap();
+    std::fs::write(
+        root.join("app/Cargo.toml"),
+        "[package]\nname = \"fx_app\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    )
+    .unwrap();
+    std::fs::write(root.join("app/src/lib.rs"), "pub fn value() -> u32 { 1 }\n").unwrap();
+}
+
+fn git(root: &Path, args: &[&str]) -> String {
+    let output = Command::new("git")
+        .arg("-C")
+        .arg(root)
+        .args([
+            "-c",
+            "user.name=aa-test",
+            "-c",
+            "user.email=aa-test@example.com",
+        ])
+        .args(args)
+        .output()
+        .expect("git runs");
+    assert!(
+        output.status.success(),
+        "git {args:?} failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    String::from_utf8_lossy(&output.stdout).trim().to_string()
+}
+
+fn init_git_workspace(tag: &str) -> PathBuf {
+    let dir = unique_temp_dir(tag);
+    write_head_fixture(&dir);
+    git(&dir, &["init", "-q"]);
+    git(&dir, &["add", "-A"]);
+    git(&dir, &["commit", "-q", "-m", "A"]);
+    dir
+}
+
+#[test]
+fn explicit_head_matching_head_is_accepted() {
+    let dir = init_git_workspace("head-match");
+    let sha = git(&dir, &["rev-parse", "HEAD"]);
+    let (code, stdout, stderr) = check_at(&dir, &["--format", "json-report", "--head", &sha]);
+    assert_eq!(code, 0, "{stdout}{stderr}");
+    let report: serde_json::Value = serde_json::from_str(&stdout).unwrap();
+    assert_eq!(report["head"]["requested"], sha);
+    assert_eq!(report["head"]["resolved"], sha);
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
+fn explicit_head_mismatching_worktree_head_is_rejected() {
+    let dir = init_git_workspace("head-mismatch");
+    let first = git(&dir, &["rev-parse", "HEAD"]);
+    std::fs::write(dir.join("app/src/lib.rs"), "pub fn value() -> u32 { 2 }\n").unwrap();
+    git(&dir, &["add", "-A"]);
+    git(&dir, &["commit", "-q", "-m", "B"]);
+    let second = git(&dir, &["rev-parse", "HEAD"]);
+    git(&dir, &["checkout", "-q", &first]);
+
+    let (code, stdout, stderr) = check_at(&dir, &["--format", "json-report", "--head", &second]);
+    assert_eq!(code, 2, "{stdout}{stderr}");
+    let report: serde_json::Value =
+        serde_json::from_str(&stdout).expect("json-report must emit an ERROR envelope");
+    assert_eq!(report["outcome"], "ERROR");
+    assert!(
+        report["status"]["reason"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("head-mismatch"),
+        "{}",
+        report["status"]
+    );
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
+fn explicit_head_nonexistent_revision_is_rejected() {
+    let dir = init_git_workspace("head-unknown");
+    let (code, stdout, stderr) = check_at(
+        &dir,
+        &["--format", "json-report", "--head", "does-not-exist"],
+    );
+    assert_eq!(code, 2, "{stdout}{stderr}");
+    let report: serde_json::Value = serde_json::from_str(&stdout).unwrap();
+    assert_eq!(report["outcome"], "ERROR");
+    assert!(
+        report["status"]["reason"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("head-unresolved"),
+        "{}",
+        report["status"]
+    );
+
+    // Legacy formats keep empty stdout and exit 2.
+    let (legacy_code, legacy_stdout, _) =
+        check_at(&dir, &["--format", "json", "--head", "does-not-exist"]);
+    assert_eq!(legacy_code, 2);
+    assert!(legacy_stdout.trim().is_empty());
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
+fn explicit_head_rejects_tracked_uncommitted_changes() {
+    let dir = init_git_workspace("head-dirty-tracked");
+    let sha = git(&dir, &["rev-parse", "HEAD"]);
+    std::fs::write(dir.join("app/src/lib.rs"), "pub fn value() -> u32 { 99 }\n").unwrap();
+    let (code, stdout, stderr) = check_at(&dir, &["--format", "json-report", "--head", &sha]);
+    assert_eq!(code, 2, "{stdout}{stderr}");
+    let report: serde_json::Value = serde_json::from_str(&stdout).unwrap();
+    assert_eq!(report["outcome"], "ERROR");
+    assert!(
+        report["status"]["reason"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("head-dirty"),
+        "{}",
+        report["status"]
+    );
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
+fn explicit_head_rejects_untracked_analyzed_files() {
+    let dir = init_git_workspace("head-dirty-untracked");
+    let sha = git(&dir, &["rev-parse", "HEAD"]);
+    std::fs::write(
+        dir.join("app/src/extra.rs"),
+        "pub fn extra() -> u32 { 7 }\n",
+    )
+    .unwrap();
+    let (code, stdout, stderr) = check_at(&dir, &["--format", "json-report", "--head", &sha]);
+    assert_eq!(code, 2, "{stdout}{stderr}");
+    let report: serde_json::Value = serde_json::from_str(&stdout).unwrap();
+    assert_eq!(report["outcome"], "ERROR");
+    assert!(
+        report["status"]["reason"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("extra.rs"),
+        "{}",
+        report["status"]
+    );
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
+fn explicit_head_without_git_fails_closed_and_default_path_is_unchanged() {
+    let dir = unique_temp_dir("head-no-git");
+    write_head_fixture(&dir);
+
+    let (code, stdout, stderr) = check_at(&dir, &["--format", "json-report", "--head", "HEAD"]);
+    assert_eq!(code, 2, "{stdout}{stderr}");
+    let report: serde_json::Value = serde_json::from_str(&stdout).unwrap();
+    assert_eq!(report["outcome"], "ERROR");
+    assert!(
+        report["status"]["reason"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("head-unresolved"),
+        "{}",
+        report["status"]
+    );
+
+    // Default path (no --head) is unchanged: null head evidence, still PASS.
+    let (code, stdout, stderr) = check_at(&dir, &["--format", "json-report"]);
+    assert_eq!(code, 0, "{stdout}{stderr}");
+    let report: serde_json::Value = serde_json::from_str(&stdout).unwrap();
+    assert_eq!(report["outcome"], "PASS");
+    assert!(report["head"]["requested"].is_null());
+    assert!(report["head"]["resolved"].is_null());
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+// --- PR #69 AA-R02-F1: HEAD evidence must match the ACTUAL analyzed set. ---
+
+fn report_at(dir: &Path, extra: &[&str]) -> (i32, serde_json::Value, String) {
+    let mut args = vec!["--format", "json-report"];
+    args.extend_from_slice(extra);
+    let (code, stdout, stderr) = check_at(dir, &args);
+    let value: serde_json::Value = serde_json::from_str(&stdout).unwrap_or(serde_json::Value::Null);
+    (code, value, stderr)
+}
+
+/// Run the common gate over a real envelope with a pinned expected head.
+fn run_gate_on(
+    python: &str,
+    dir: &Path,
+    envelope: &serde_json::Value,
+    expected_head: Option<&str>,
+    required: bool,
+) -> (i32, serde_json::Value) {
+    let envelope_path = dir.join("gate-envelope.json");
+    std::fs::write(
+        &envelope_path,
+        serde_json::to_string_pretty(envelope).unwrap(),
+    )
+    .unwrap();
+    let config_path = dir.join("gate-config.json");
+    let config = serde_json::json!({
+        "schema_version": 1,
+        "expected_head": expected_head,
+        "analyzers": [{
+            "id": envelope["tool"]["name"],
+            "result": envelope_path.to_str().unwrap(),
+            "required": required,
+            "allow_skip": true,
+            "trusted_contract_digest": envelope["contract"]["digest"],
+            "max_important_unresolved": 1000
+        }]
+    });
+    std::fs::write(&config_path, serde_json::to_string_pretty(&config).unwrap()).unwrap();
+    let gate =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tools/analyzer-gate/analyzer_gate.py");
+    let output = Command::new(python)
+        .arg(gate)
+        .arg("--config")
+        .arg(&config_path)
+        .output()
+        .expect("python gate runs");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let report: serde_json::Value = serde_json::from_str(&stdout).unwrap_or_else(|error| {
+        panic!(
+            "gate must print JSON: {error}\n{stdout}\n{}",
+            String::from_utf8_lossy(&output.stderr)
+        )
+    });
+    (output.status.code().unwrap_or(-1), report)
+}
+
+fn reasons_contain(report: &serde_json::Value, reason: &str) -> bool {
+    report["reasons"]
+        .as_array()
+        .map(|reasons| reasons.iter().any(|item| item == reason))
+        .unwrap_or(false)
+}
+
+#[test]
+fn dirty_worktree_report_without_head_is_not_head_verified() {
+    let Some(python) = python_interpreter() else {
+        eprintln!("skipping: no Python interpreter");
+        return;
+    };
+    let dir = init_git_workspace("f1-dirty-untracked");
+    let sha = git(&dir, &["rev-parse", "HEAD"]);
+    std::fs::write(
+        dir.join("app/src/extra.rs"),
+        "pub fn extra() -> u32 { 7 }\n",
+    )
+    .unwrap();
+
+    let (code, report, stderr) = report_at(&dir, &[]);
+    assert_eq!(code, 0, "ordinary analysis keeps its exit code: {stderr}");
+    assert_eq!(report["outcome"], "PASS");
+    assert!(
+        report["head"]["resolved"].is_null(),
+        "a dirty worktree must not present HEAD as verified: {}",
+        report["head"]
+    );
+    assert!(
+        report["status"]["reason"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("head-dirty"),
+        "{}",
+        report["status"]
+    );
+
+    let (gate_code, gate_report) = run_gate_on(python, &dir, &report, Some(&sha), true);
+    assert_eq!(
+        gate_code, 1,
+        "an expected-head gate must reject unverified evidence: {gate_report}"
+    );
+    assert!(reasons_contain(&gate_report, "result-head-missing"));
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
+fn tracked_change_report_without_head_is_not_head_verified() {
+    let Some(python) = python_interpreter() else {
+        eprintln!("skipping: no Python interpreter");
+        return;
+    };
+    let dir = init_git_workspace("f1-dirty-tracked");
+    let sha = git(&dir, &["rev-parse", "HEAD"]);
+    std::fs::write(dir.join("app/src/lib.rs"), "pub fn value() -> u32 { 99 }\n").unwrap();
+
+    let (code, report, stderr) = report_at(&dir, &[]);
+    assert_eq!(code, 0, "{stderr}");
+    assert!(
+        report["head"]["resolved"].is_null(),
+        "modified tracked source must not present HEAD as verified: {}",
+        report["head"]
+    );
+    let (gate_code, gate_report) = run_gate_on(python, &dir, &report, Some(&sha), true);
+    assert_eq!(gate_code, 1, "{gate_report}");
+    assert!(reasons_contain(&gate_report, "result-head-missing"));
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
+fn explicit_head_rejects_untracked_rust_with_japanese_name() {
+    let dir = init_git_workspace("f1-japanese");
+    let sha = git(&dir, &["rev-parse", "HEAD"]);
+    std::fs::write(
+        dir.join("app/src/日本語.rs"),
+        "pub fn nihongo() -> u32 { 1 }\n",
+    )
+    .unwrap();
+    let (code, report, stderr) = report_at(&dir, &["--head", &sha]);
+    assert_eq!(code, 2, "{stderr}");
+    assert_eq!(report["outcome"], "ERROR");
+    assert!(
+        report["status"]["reason"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("head-dirty"),
+        "{}",
+        report["status"]
+    );
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
+fn explicit_head_rejects_untracked_rust_with_space_in_name() {
+    let dir = init_git_workspace("f1-quoted");
+    let sha = git(&dir, &["rev-parse", "HEAD"]);
+    std::fs::write(
+        dir.join("app/src/with space.rs"),
+        "pub fn spaced() -> u32 { 1 }\n",
+    )
+    .unwrap();
+    let (code, report, stderr) = report_at(&dir, &["--head", &sha]);
+    assert_eq!(code, 2, "{stderr}");
+    assert_eq!(report["outcome"], "ERROR");
+    assert!(
+        report["status"]["reason"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("with space.rs"),
+        "quoted porcelain paths must still be identified: {}",
+        report["status"]
+    );
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
+fn explicit_head_rejects_analyzed_ignored_rust_file() {
+    let dir = init_git_workspace("f1-ignored");
+    std::fs::write(dir.join(".gitignore"), "app/src/ignored.rs\n").unwrap();
+    git(&dir, &["add", "-A"]);
+    git(&dir, &["commit", "-q", "-m", "ignore"]);
+    let sha = git(&dir, &["rev-parse", "HEAD"]);
+    std::fs::write(
+        dir.join("app/src/ignored.rs"),
+        "pub fn ignored() -> u32 { 1 }\n",
+    )
+    .unwrap();
+
+    let (code, report, stderr) = report_at(&dir, &["--head", &sha]);
+    assert_eq!(code, 2, "{stderr}");
+    assert_eq!(report["outcome"], "ERROR");
+    assert!(
+        report["status"]["reason"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("head-dirty"),
+        "{}",
+        report["status"]
+    );
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
+fn explicit_head_ignores_non_analyzed_untracked_files() {
+    let dir = init_git_workspace("f1-logs");
+    let sha = git(&dir, &["rev-parse", "HEAD"]);
+    std::fs::write(dir.join("metrics.jsonl"), "{\"run\": 1}\n").unwrap();
+    std::fs::write(dir.join("notes.txt"), "not analyzed\n").unwrap();
+    let (code, report, stderr) = report_at(&dir, &["--head", &sha]);
+    assert_eq!(code, 0, "{stderr}");
+    assert_eq!(report["head"]["resolved"], sha);
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+// --- PR #69 AA-R02-F2: tracked deletions/manifest changes invalidate HEAD. ---
+
+fn assert_default_report_not_head_verified(python: &str, dir: &Path, sha: &str) {
+    let (code, report, stderr) = report_at(dir, &[]);
+    assert_eq!(code, 0, "ordinary analysis keeps its exit code: {stderr}");
+    assert!(
+        report["head"]["resolved"].is_null(),
+        "a tracked worktree change must clear HEAD evidence: {}",
+        report["head"]
+    );
+    assert!(
+        report["status"]["reason"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("head-dirty"),
+        "{}",
+        report["status"]
+    );
+    let (gate_code, gate_report) = run_gate_on(python, dir, &report, Some(sha), true);
+    assert_eq!(
+        gate_code, 1,
+        "an expected-head gate must reject unverified evidence: {gate_report}"
+    );
+    assert!(reasons_contain(&gate_report, "result-head-missing"));
+}
+
+#[test]
+fn deleted_tracked_rust_source_is_not_head_verified() {
+    let Some(python) = python_interpreter() else {
+        eprintln!("skipping: no Python interpreter");
+        return;
+    };
+    let dir = init_git_workspace("f2-deleted");
+    let contract_path = dir.join("architecture.contract.json");
+    let mut contract: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&contract_path).unwrap()).unwrap();
+    contract["rules"]["unsafe_policy"]["mode"] = serde_json::json!("deny");
+    std::fs::write(
+        &contract_path,
+        serde_json::to_string_pretty(&contract).unwrap(),
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("app/src/extra.rs"),
+        "pub fn bad() -> u32 { unsafe { 1 } }\n",
+    )
+    .unwrap();
+    git(&dir, &["add", "-A"]);
+    git(&dir, &["commit", "-q", "-m", "violation"]);
+    let sha = git(&dir, &["rev-parse", "HEAD"]);
+
+    // The committed extra.rs is a detectable contract violation.
+    let (code, report, stderr) = report_at(&dir, &[]);
+    assert_eq!(code, 1, "extra.rs must be detected: {report} {stderr}");
+    assert!(
+        report["metrics"]["by_rule"].get("AA-RS-006").is_some(),
+        "{report}"
+    );
+
+    // Deleting it removes the violation from the analyzed set, but the
+    // worktree is no longer the reported commit.
+    std::fs::remove_file(dir.join("app/src/extra.rs")).unwrap();
+    assert_default_report_not_head_verified(python, &dir, &sha);
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
+fn manifest_change_is_not_head_verified() {
+    let Some(python) = python_interpreter() else {
+        eprintln!("skipping: no Python interpreter");
+        return;
+    };
+    let dir = init_multi_member_git_workspace("f2-manifest");
+    let sha = git(&dir, &["rev-parse", "HEAD"]);
+
+    // Sanity: the clean tree is head-verified.
+    let (code, report, _) = report_at(&dir, &[]);
+    assert_eq!(code, 0);
+    assert_eq!(report["head"]["resolved"], sha);
+
+    // The dependency is removed: the cargo graph changes while every Rust
+    // source file stays byte-identical.
+    let manifest = dir.join("app/Cargo.toml");
+    let text = std::fs::read_to_string(&manifest).unwrap();
+    let changed = text.replace("[dependencies]\nfx_core = { path = \"../core\" }\n", "");
+    assert_ne!(text, changed, "fixture must actually remove the dependency");
+    std::fs::write(&manifest, changed).unwrap();
+
+    assert_default_report_not_head_verified(python, &dir, &sha);
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
+fn staged_tracked_deletion_is_not_head_verified() {
+    let Some(python) = python_interpreter() else {
+        eprintln!("skipping: no Python interpreter");
+        return;
+    };
+    let dir = init_git_workspace("f2-staged-delete");
+    std::fs::write(
+        dir.join("app/src/extra.rs"),
+        "pub fn extra() -> u32 { 1 }\n",
+    )
+    .unwrap();
+    git(&dir, &["add", "-A"]);
+    git(&dir, &["commit", "-q", "-m", "extra"]);
+    let sha = git(&dir, &["rev-parse", "HEAD"]);
+    git(&dir, &["rm", "-q", "app/src/extra.rs"]);
+
+    assert_default_report_not_head_verified(python, &dir, &sha);
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+fn init_multi_member_git_workspace(tag: &str) -> PathBuf {
+    let dir = unique_temp_dir(tag);
+    std::fs::create_dir_all(dir.join("app/src")).unwrap();
+    std::fs::create_dir_all(dir.join("core/src")).unwrap();
+    std::fs::write(
+        dir.join("Cargo.toml"),
+        "[workspace]\nmembers = [\"app\", \"core\"]\n",
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("architecture.contract.json"),
+        r#"{
+  "schema_version": 1,
+  "layers": [
+    { "name": "app", "crates": ["fx_app"] },
+    { "name": "core", "crates": ["fx_core"] }
+  ],
+  "rules": {
+    "allow": [{ "from": "app", "to": "core" }],
+    "unsafe_policy": { "mode": "warn" }
+  },
+  "unclassified": { "mode": "allow" }
+}
+"#,
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("app/Cargo.toml"),
+        "[package]\nname = \"fx_app\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[dependencies]\nfx_core = { path = \"../core\" }\n",
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("app/src/lib.rs"),
+        "pub fn value() -> u32 { fx_core::value() }\n",
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("core/Cargo.toml"),
+        "[package]\nname = \"fx_core\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    )
+    .unwrap();
+    std::fs::write(dir.join("core/src/lib.rs"), "pub fn value() -> u32 { 1 }\n").unwrap();
+    git(&dir, &["init", "-q"]);
+    git(&dir, &["add", "-A"]);
+    git(&dir, &["commit", "-q", "-m", "A"]);
+    dir
+}

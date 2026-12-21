@@ -17,6 +17,8 @@
 //! - DEFER: per-occurrence `exceptions` with justifications (C# schema v5),
 //!   `dependencyGraph.requireAcyclic` cycle check, baseline file, SARIF.
 
+pub mod sha256;
+
 use serde::{Deserialize, Serialize};
 use std::path::Path;
 use thiserror::Error;
@@ -170,17 +172,30 @@ impl Contract {
     }
 
     pub fn from_file(path: &Path) -> Result<Self, ContractError> {
-        let text = std::fs::read_to_string(path).map_err(|source| ContractError::Io {
+        Self::from_file_with_digest(path).map(|(contract, _digest)| contract)
+    }
+
+    /// Load a contract and return `(contract, sha256 hex of the exact file
+    /// bytes)`. The digest is evidence for COMMON-F05: a gate must compare it
+    /// against an expected value pinned outside the analyzed repository.
+    pub fn from_file_with_digest(path: &Path) -> Result<(Self, String), ContractError> {
+        let bytes = std::fs::read(path).map_err(|source| ContractError::Io {
             path: path.display().to_string(),
             source,
         })?;
-        Self::from_json_str(&text).map_err(|err| match err {
+        let digest = sha256::sha256_hex(&bytes);
+        let text = String::from_utf8(bytes).map_err(|err| ContractError::Io {
+            path: path.display().to_string(),
+            source: std::io::Error::new(std::io::ErrorKind::InvalidData, err),
+        })?;
+        let contract = Self::from_json_str(&text).map_err(|err| match err {
             ContractError::Parse { source, .. } => ContractError::Parse {
                 path: path.display().to_string(),
                 source,
             },
             other => other,
-        })
+        })?;
+        Ok((contract, digest))
     }
 
     pub fn validate(&self) -> Result<(), ContractError> {

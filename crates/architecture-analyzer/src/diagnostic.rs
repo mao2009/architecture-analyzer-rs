@@ -44,6 +44,12 @@ pub struct Diagnostic {
     pub precision: Option<Precision>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub hint: Option<String>,
+    /// Structured analysis-gap reason for `AA-RS-008` (copied from
+    /// `UnresolvedUsage.reason` or a graph-identity token). Kept out of every
+    /// legacy output (JSON/SARIF/human) so existing formats stay
+    /// byte-identical; it feeds the common report's `coverage.by_reason`.
+    #[serde(default, skip_serializing)]
+    pub reason: Option<String>,
 }
 
 impl Diagnostic {
@@ -62,6 +68,7 @@ impl Diagnostic {
             evidence: None,
             precision: Some(Precision::Confirmed),
             hint: None,
+            reason: None,
         }
     }
 
