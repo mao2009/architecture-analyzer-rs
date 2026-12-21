@@ -141,6 +141,22 @@ envelope) when:
 
 Untracked non-analyzed files (a metrics log, `Cargo.lock`) do not reject.
 
+Independently of `--head`, HEAD evidence is only presented as verified when
+the files the analyzer **actually read** are tracked at HEAD and unmodified.
+This comparison passes paths as argv to `git ls-files --error-unmatch` and
+`git diff --quiet HEAD --` (literal pathspecs), so Japanese names and names
+with spaces are handled exactly, and git-ignore status is irrelevant: the
+walker reads ignored Rust sources too, so an ignored-but-analyzed file is not
+part of the commit. If any analyzed file is untracked, ignored, or modified:
+
+- the default path keeps its exit code but clears `head.requested` /
+  `head.resolved` and records a `head-dirty` reason, so a gate configured
+  with `expected_head` is non-PASS;
+- the explicit `--head` path exits 2 with an ERROR envelope.
+
+Untracked files the analyzer does not read (logs, `Cargo.lock`, `target/`)
+keep the existing behavior.
+
 ## Trusted contract identity (COMMON-F05)
 
 `contract.digest` is `sha256:` plus the lowercase hex SHA-256 of the exact

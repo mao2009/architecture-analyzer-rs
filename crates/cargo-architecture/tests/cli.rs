@@ -1306,3 +1306,214 @@ fn explicit_head_without_git_fails_closed_and_default_path_is_unchanged() {
     assert!(report["head"]["resolved"].is_null());
     std::fs::remove_dir_all(&dir).ok();
 }
+
+// --- PR #69 AA-R02-F1: HEAD evidence must match the ACTUAL analyzed set. ---
+
+fn report_at(dir: &Path, extra: &[&str]) -> (i32, serde_json::Value, String) {
+    let mut args = vec!["--format", "json-report"];
+    args.extend_from_slice(extra);
+    let (code, stdout, stderr) = check_at(dir, &args);
+    let value: serde_json::Value = serde_json::from_str(&stdout).unwrap_or(serde_json::Value::Null);
+    (code, value, stderr)
+}
+
+/// Run the common gate over a real envelope with a pinned expected head.
+fn run_gate_on(
+    python: &str,
+    dir: &Path,
+    envelope: &serde_json::Value,
+    expected_head: Option<&str>,
+    required: bool,
+) -> (i32, serde_json::Value) {
+    let envelope_path = dir.join("gate-envelope.json");
+    std::fs::write(
+        &envelope_path,
+        serde_json::to_string_pretty(envelope).unwrap(),
+    )
+    .unwrap();
+    let config_path = dir.join("gate-config.json");
+    let config = serde_json::json!({
+        "schema_version": 1,
+        "expected_head": expected_head,
+        "analyzers": [{
+            "id": envelope["tool"]["name"],
+            "result": envelope_path.to_str().unwrap(),
+            "required": required,
+            "allow_skip": true,
+            "trusted_contract_digest": envelope["contract"]["digest"],
+            "max_important_unresolved": 1000
+        }]
+    });
+    std::fs::write(&config_path, serde_json::to_string_pretty(&config).unwrap()).unwrap();
+    let gate =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tools/analyzer-gate/analyzer_gate.py");
+    let output = Command::new(python)
+        .arg(gate)
+        .arg("--config")
+        .arg(&config_path)
+        .output()
+        .expect("python gate runs");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let report: serde_json::Value = serde_json::from_str(&stdout).unwrap_or_else(|error| {
+        panic!(
+            "gate must print JSON: {error}\n{stdout}\n{}",
+            String::from_utf8_lossy(&output.stderr)
+        )
+    });
+    (output.status.code().unwrap_or(-1), report)
+}
+
+fn reasons_contain(report: &serde_json::Value, reason: &str) -> bool {
+    report["reasons"]
+        .as_array()
+        .map(|reasons| reasons.iter().any(|item| item == reason))
+        .unwrap_or(false)
+}
+
+#[test]
+fn dirty_worktree_report_without_head_is_not_head_verified() {
+    let Some(python) = python_interpreter() else {
+        eprintln!("skipping: no Python interpreter");
+        return;
+    };
+    let dir = init_git_workspace("f1-dirty-untracked");
+    let sha = git(&dir, &["rev-parse", "HEAD"]);
+    std::fs::write(
+        dir.join("app/src/extra.rs"),
+        "pub fn extra() -> u32 { 7 }\n",
+    )
+    .unwrap();
+
+    let (code, report, stderr) = report_at(&dir, &[]);
+    assert_eq!(code, 0, "ordinary analysis keeps its exit code: {stderr}");
+    assert_eq!(report["outcome"], "PASS");
+    assert!(
+        report["head"]["resolved"].is_null(),
+        "a dirty worktree must not present HEAD as verified: {}",
+        report["head"]
+    );
+    assert!(
+        report["status"]["reason"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("head-dirty"),
+        "{}",
+        report["status"]
+    );
+
+    let (gate_code, gate_report) = run_gate_on(python, &dir, &report, Some(&sha), true);
+    assert_eq!(
+        gate_code, 1,
+        "an expected-head gate must reject unverified evidence: {gate_report}"
+    );
+    assert!(reasons_contain(&gate_report, "result-head-missing"));
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
+fn tracked_change_report_without_head_is_not_head_verified() {
+    let Some(python) = python_interpreter() else {
+        eprintln!("skipping: no Python interpreter");
+        return;
+    };
+    let dir = init_git_workspace("f1-dirty-tracked");
+    let sha = git(&dir, &["rev-parse", "HEAD"]);
+    std::fs::write(dir.join("app/src/lib.rs"), "pub fn value() -> u32 { 99 }\n").unwrap();
+
+    let (code, report, stderr) = report_at(&dir, &[]);
+    assert_eq!(code, 0, "{stderr}");
+    assert!(
+        report["head"]["resolved"].is_null(),
+        "modified tracked source must not present HEAD as verified: {}",
+        report["head"]
+    );
+    let (gate_code, gate_report) = run_gate_on(python, &dir, &report, Some(&sha), true);
+    assert_eq!(gate_code, 1, "{gate_report}");
+    assert!(reasons_contain(&gate_report, "result-head-missing"));
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
+fn explicit_head_rejects_untracked_rust_with_japanese_name() {
+    let dir = init_git_workspace("f1-japanese");
+    let sha = git(&dir, &["rev-parse", "HEAD"]);
+    std::fs::write(
+        dir.join("app/src/日本語.rs"),
+        "pub fn nihongo() -> u32 { 1 }\n",
+    )
+    .unwrap();
+    let (code, report, stderr) = report_at(&dir, &["--head", &sha]);
+    assert_eq!(code, 2, "{stderr}");
+    assert_eq!(report["outcome"], "ERROR");
+    assert!(
+        report["status"]["reason"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("head-dirty"),
+        "{}",
+        report["status"]
+    );
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
+fn explicit_head_rejects_untracked_rust_with_space_in_name() {
+    let dir = init_git_workspace("f1-quoted");
+    let sha = git(&dir, &["rev-parse", "HEAD"]);
+    std::fs::write(
+        dir.join("app/src/with space.rs"),
+        "pub fn spaced() -> u32 { 1 }\n",
+    )
+    .unwrap();
+    let (code, report, stderr) = report_at(&dir, &["--head", &sha]);
+    assert_eq!(code, 2, "{stderr}");
+    assert_eq!(report["outcome"], "ERROR");
+    assert!(
+        report["status"]["reason"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("with space.rs"),
+        "quoted porcelain paths must still be identified: {}",
+        report["status"]
+    );
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
+fn explicit_head_rejects_analyzed_ignored_rust_file() {
+    let dir = init_git_workspace("f1-ignored");
+    std::fs::write(dir.join(".gitignore"), "app/src/ignored.rs\n").unwrap();
+    git(&dir, &["add", "-A"]);
+    git(&dir, &["commit", "-q", "-m", "ignore"]);
+    let sha = git(&dir, &["rev-parse", "HEAD"]);
+    std::fs::write(
+        dir.join("app/src/ignored.rs"),
+        "pub fn ignored() -> u32 { 1 }\n",
+    )
+    .unwrap();
+
+    let (code, report, stderr) = report_at(&dir, &["--head", &sha]);
+    assert_eq!(code, 2, "{stderr}");
+    assert_eq!(report["outcome"], "ERROR");
+    assert!(
+        report["status"]["reason"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("head-dirty"),
+        "{}",
+        report["status"]
+    );
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
+fn explicit_head_ignores_non_analyzed_untracked_files() {
+    let dir = init_git_workspace("f1-logs");
+    let sha = git(&dir, &["rev-parse", "HEAD"]);
+    std::fs::write(dir.join("metrics.jsonl"), "{\"run\": 1}\n").unwrap();
+    std::fs::write(dir.join("notes.txt"), "not analyzed\n").unwrap();
+    let (code, report, stderr) = report_at(&dir, &["--head", &sha]);
+    assert_eq!(code, 0, "{stderr}");
+    assert_eq!(report["head"]["resolved"], sha);
+    std::fs::remove_dir_all(&dir).ok();
+}

@@ -446,8 +446,11 @@ fn important_unresolved(diagnostic: &Diagnostic, contract: &Contract) -> bool {
 }
 
 /// Distinct source files the analysis touched (module/dependency/API/unsafe
-/// records plus unresolved markers). Derived from records, never estimated.
-pub fn files_analyzed(sources: &BTreeMap<String, SourceAnalysis>) -> u64 {
+/// records plus unresolved markers), as absolute paths. Derived from records,
+/// never estimated.
+pub fn analyzed_files(
+    sources: &BTreeMap<String, SourceAnalysis>,
+) -> std::collections::BTreeSet<std::path::PathBuf> {
     let mut files = std::collections::BTreeSet::new();
     for analysis in sources.values() {
         for module in &analysis.modules {
@@ -466,7 +469,12 @@ pub fn files_analyzed(sources: &BTreeMap<String, SourceAnalysis>) -> u64 {
             files.insert(item.file.clone());
         }
     }
-    files.len() as u64
+    files
+}
+
+/// Count of [`analyzed_files`].
+pub fn files_analyzed(sources: &BTreeMap<String, SourceAnalysis>) -> u64 {
+    analyzed_files(sources).len() as u64
 }
 
 #[cfg(test)]

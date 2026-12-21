@@ -440,7 +440,8 @@ fn merge_source_analysis(
 struct AnalysisRun {
     diagnostics: Vec<Diagnostic>,
     coverage: report::Coverage,
-    files_analyzed: u64,
+    /// Absolute paths of every source file the analysis actually read.
+    analyzed_files: std::collections::BTreeSet<PathBuf>,
 }
 
 fn analyze(loaded: &Loaded, strict: bool) -> Result<AnalysisRun, String> {
@@ -490,11 +491,11 @@ fn analyze(loaded: &Loaded, strict: bool) -> Result<AnalysisRun, String> {
         diagnostics: &diagnostics,
     }
     .aggregate();
-    let files_analyzed = report::files_analyzed(&sources);
+    let analyzed_files = report::analyzed_files(&sources);
     Ok(AnalysisRun {
         diagnostics,
         coverage,
-        files_analyzed,
+        analyzed_files,
     })
 }
 
@@ -818,6 +819,83 @@ fn resolve_explicit_head(manifest: &Path, rev: &str) -> Result<HeadEvidence, Str
     })
 }
 
+fn git_paths_succeed(dir: &Path, args: &[&str], paths: &[PathBuf]) -> bool {
+    let mut command = std::process::Command::new("git");
+    command
+        .arg("-C")
+        .arg(dir)
+        // Treat every path literally: a filename starting with ':' or
+        // containing glob characters is not pathspec magic.
+        .env("GIT_LITERAL_PATHSPECS", "1")
+        .args(args);
+    for path in paths {
+        command.arg(path);
+    }
+    command
+        .output()
+        .map(|output| output.status.success())
+        .unwrap_or(false)
+}
+
+/// Verify that every source file the analyzer actually read is tracked at
+/// HEAD and unmodified (AA-R02-F1).
+///
+/// Git ignore status is deliberately irrelevant: `walkdir` reads ignored
+/// files too, so an ignored-but-analyzed file is not part of the commit. Paths
+/// are passed as argv (never parsed from quoted porcelain output), so
+/// Japanese names, spaces and other escapable characters compare exactly.
+fn verify_analyzed_files(
+    manifest: &Path,
+    files: &std::collections::BTreeSet<PathBuf>,
+) -> Result<(), String> {
+    let dir = head_dir(manifest);
+    let root =
+        std::fs::canonicalize(dir).unwrap_or_else(|_| architecture_analyzer::normalize_path(dir));
+    let mut relatives = Vec::new();
+    for file in files {
+        // cargo may canonicalize through symlinks (e.g. macOS /tmp); compare
+        // canonical forms so a legitimate file is not reported as outside.
+        let canonical = std::fs::canonicalize(file).unwrap_or_else(|_| file.clone());
+        let relative = canonical.strip_prefix(&root).map_err(|_| {
+            format!(
+                "head-dirty: analyzed file '{}' is outside the workspace",
+                file.display()
+            )
+        })?;
+        if !relative.as_os_str().is_empty() {
+            relatives.push(relative.to_path_buf());
+        }
+    }
+    if relatives.is_empty() {
+        return Ok(());
+    }
+
+    // Fast path: two argv checks over the whole set.
+    if git_paths_succeed(dir, &["ls-files", "--error-unmatch", "--"], &relatives)
+        && git_paths_succeed(dir, &["diff", "--quiet", "HEAD", "--"], &relatives)
+    {
+        return Ok(());
+    }
+
+    // Slow path: name the first offending file precisely.
+    for relative in &relatives {
+        let one = std::slice::from_ref(relative);
+        if !git_paths_succeed(dir, &["ls-files", "--error-unmatch", "--"], one) {
+            return Err(format!(
+                "head-dirty: analyzed file '{}' is not tracked at HEAD",
+                relative.display()
+            ));
+        }
+        if !git_paths_succeed(dir, &["diff", "--quiet", "HEAD", "--"], one) {
+            return Err(format!(
+                "head-dirty: analyzed file '{}' is modified in the working tree",
+                relative.display()
+            ));
+        }
+    }
+    Err("head-dirty: analyzed files do not match HEAD".to_string())
+}
+
 fn resolve_head(manifest: &Path, requested: Option<&str>) -> (HeadEvidence, Option<String>) {
     let rev = requested.unwrap_or("HEAD");
     let dir = head_dir(manifest);
@@ -921,13 +999,29 @@ fn cmd_check(
     // null/mismatched head when it requires one.
     let needs_evidence =
         matches!(format, Format::JsonReport) || metrics_out.is_some() || head.is_some();
-    let (head_evidence, head_reason) = if let Some(evidence) = explicit_head {
+    let (mut head_evidence, mut head_reason) = if let Some(evidence) = explicit_head {
         (evidence, None)
     } else if needs_evidence {
         resolve_head(&loaded.manifest, None)
     } else {
         (HeadEvidence::default(), None)
     };
+
+    // AA-R02-F1: HEAD evidence may only be presented when the files the
+    // analyzer actually read are tracked at HEAD and unmodified. An explicit
+    // --head stays strict (exit 2); the default path keeps its exit code but
+    // clears the evidence so a gate requiring HEAD is non-PASS.
+    if head.is_some() {
+        if let Err(message) = verify_analyzed_files(&loaded.manifest, &run.analyzed_files) {
+            let duration_ms = started.elapsed().as_millis() as u64;
+            return emit_error_envelope(cli, format, head.as_deref(), &message, duration_ms);
+        }
+    } else if head_evidence.resolved.is_some() {
+        if let Err(message) = verify_analyzed_files(&loaded.manifest, &run.analyzed_files) {
+            head_evidence = HeadEvidence::default();
+            head_reason = Some(message);
+        }
+    }
 
     let no_target = run.coverage.analyzed_targets == 0 && !has_errors;
     let state = if no_target {
@@ -985,7 +1079,7 @@ fn cmd_check(
         status,
         exit_code: i32::from(exit_code),
         duration_ms,
-        files_analyzed: run.files_analyzed,
+        files_analyzed: run.analyzed_files.len() as u64,
     };
 
     match format {
