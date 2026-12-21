@@ -123,13 +123,45 @@ directory:
 
 - success: `requested` is the revision, `resolved` is the full 40-character
   lowercase commit SHA;
-- no git metadata / unknown revision / malformed output: `requested` and
-  `resolved` are both `null` and `status.reason` records why.
+- no git metadata / unknown revision / malformed output (default path):
+  `requested` and `resolved` are both `null` and `status.reason` records why.
 
-A SHA is never fabricated and `resolved` is never caller-supplied. HEAD
-evidence does **not** change the legacy exit code; a gate that requires HEAD
-evidence rejects a null or mismatched head (`result-head-missing` /
-`result-head-mismatch` / `result-stale`).
+A SHA is never fabricated and `resolved` is never caller-supplied. Without
+`--head`, HEAD evidence does **not** change the legacy exit code; a gate that
+requires HEAD evidence rejects a null or mismatched head
+(`result-head-missing` / `result-head-mismatch` / `result-stale`).
+
+An **explicit** `--head <REV>` is a claim about the analyzed tree, so it is
+validated before analysis and rejected (exit 2; `json-report` emits an ERROR
+envelope) when:
+
+- the revision cannot be resolved (`head-unresolved`), including in a
+  non-git directory;
+- it does not equal the checked-out `HEAD` (`head-mismatch`);
+- the working tree has tracked modifications or untracked files the analyzer
+  would read (`*.rs`, `Cargo.toml`, `architecture.contract.json`) —
+  `head-dirty`, because the analyzed content is not the reported commit.
+
+Untracked non-analyzed files (a metrics log, `Cargo.lock`) do not reject.
+
+Independently of `--head`, HEAD evidence is only presented as verified when
+the files the analyzer **actually read** are tracked at HEAD and unmodified.
+This comparison passes paths as argv to `git ls-files --error-unmatch` and
+`git diff --quiet HEAD --` (literal pathspecs), so Japanese names and names
+with spaces are handled exactly, and git-ignore status is irrelevant: the
+walker reads ignored Rust sources too, so an ignored-but-analyzed file is not
+part of the commit. If any analyzed file is untracked, ignored, or modified:
+
+- the default path keeps its exit code but clears `head.requested` /
+  `head.resolved` and records a `head-dirty` reason, so a gate configured
+  with `expected_head` is non-PASS;
+- the explicit `--head` path exits 2 with an ERROR envelope.
+
+Untracked files the analyzer does not read (logs, `Cargo.lock`, `target/`)
+keep the existing behavior. The default path also withholds HEAD evidence
+when any tracked file is modified or deleted (staged or unstaged), including
+`Cargo.toml`/`Cargo.lock`: such changes can alter what is analyzed without
+leaving a trace in the analyzed-file set.
 
 ## Trusted contract identity (COMMON-F05)
 
@@ -165,7 +197,8 @@ The coverage unit is one **workspace member crate** (`details.unit`).
   (e.g. `include!` out-of-tree code).
 - `by_reason`: observed unresolved reason token -> count
   (`macro-expansion`, `cfg-gated`, `glob-import`, `lib-name-collision`,
-  `dynamic-process-program`, ...). Only observed reasons appear.
+  `dynamic-process-program`, `ambiguous-process-command`, ...). Only
+  observed reasons appear.
 - `by_layer` / `by_package` / `by_module`: the same records attributed to
   the layer of their use site / owning crate (`unclassified` when no layer
   matches), the owning package, and the obscured module when the producing
@@ -184,7 +217,8 @@ The coverage unit is one **workspace member crate** (`details.unit`).
   - the owning crate is unclassified and `unclassified.mode != "allow"`,
     or a `process_policy` is enabled (an unclassified spawn site fails
     closed); or
-  - it is a dynamic process spawn (`dynamic-process-program`).
+  - it is a dynamic or ambiguous process spawn
+    (`dynamic-process-program` / `ambiguous-process-command`).
   - Unknown origin counts as important (fail-closed). `UNSUPPORTED` records
     are counted separately and are not part of this count.
 
@@ -251,9 +285,10 @@ Fail-closed rules (all reasons are listed, never just the first):
 4. missing or out-of-vocabulary `status`/`outcome`, or `outcome` is not the
    derivation of `status.state` x `status.result` (§3) ->
    `result-invalid-status`
-5. required analyzer with outcome `ERROR` / `SKIP` -> `result-error` /
-   `result-skip`. `SKIP` is allowed with `allow_skip: true`; `required:
-   false` makes the analyzer optional, so its `SKIP` is allowed regardless.
+5. required analyzer with outcome `ERROR` / `SKIP` / `FAIL` ->
+   `result-error` / `result-skip` / `result-fail`. `SKIP` is allowed with
+   `allow_skip: true`; `required: false` makes the analyzer optional, so its
+   `SKIP` and `FAIL` are allowed regardless.
 6. expected head set and `head.resolved` null or different ->
    `result-head-missing` / `result-head-mismatch`
 7. trusted contract digest differs -> `result-contract-tampered`

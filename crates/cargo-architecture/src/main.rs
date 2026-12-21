@@ -460,7 +460,8 @@ fn merge_source_analysis(
 struct AnalysisRun {
     diagnostics: Vec<Diagnostic>,
     coverage: report::Coverage,
-    files_analyzed: u64,
+    /// Absolute paths of every source file the analysis actually read.
+    analyzed_files: std::collections::BTreeSet<PathBuf>,
 }
 
 fn analyze(loaded: &Loaded, strict: bool) -> Result<AnalysisRun, String> {
@@ -510,11 +511,11 @@ fn analyze(loaded: &Loaded, strict: bool) -> Result<AnalysisRun, String> {
         diagnostics: &diagnostics,
     }
     .aggregate();
-    let files_analyzed = report::files_analyzed(&sources);
+    let analyzed_files = report::analyzed_files(&sources);
     Ok(AnalysisRun {
         diagnostics,
         coverage,
-        files_analyzed,
+        analyzed_files,
     })
 }
 
@@ -739,12 +740,204 @@ fn check_exit_code(diagnostics: &[Diagnostic], strict: bool) -> u8 {
 /// `requested` defaults to `HEAD`. On any failure (no git metadata, unknown
 /// revision, malformed output) both `requested` and `resolved` are `null` and
 /// a reason is returned: a SHA is never fabricated.
-fn resolve_head(manifest: &Path, requested: Option<&str>) -> (HeadEvidence, Option<String>) {
-    let rev = requested.unwrap_or("HEAD");
-    let dir = manifest
+fn is_full_lower_hex(value: &str) -> bool {
+    value.len() == 40
+        && value
+            .chars()
+            .all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase())
+}
+
+fn head_dir(manifest: &Path) -> &Path {
+    manifest
         .parent()
         .filter(|parent| !parent.as_os_str().is_empty())
-        .unwrap_or_else(|| Path::new("."));
+        .unwrap_or_else(|| Path::new("."))
+}
+
+/// Run git in `dir`, returning trimmed stdout on success.
+fn git_stdout(dir: &Path, args: &[&str]) -> Result<String, String> {
+    let output = std::process::Command::new("git")
+        .arg("-C")
+        .arg(dir)
+        .args(args)
+        .output()
+        .map_err(|source| {
+            format!(
+                "head-unresolved: cannot run git in {}: {source}",
+                dir.display()
+            )
+        })?;
+    if !output.status.success() {
+        return Err(format!(
+            "head-unresolved: git {:?} failed in {}",
+            args,
+            dir.display()
+        ));
+    }
+    Ok(String::from_utf8_lossy(&output.stdout).trim().to_string())
+}
+
+/// The analyzer only reads Rust sources of workspace members plus manifests
+/// and the contract. Untracked files outside those classes do not change the
+/// analyzed content (e.g. a metrics log or `Cargo.lock`).
+fn would_be_analyzed(path: &Path) -> bool {
+    path.extension().is_some_and(|ext| ext == "rs")
+        || path.file_name().is_some_and(|name| {
+            let name = name.to_string_lossy();
+            name == "Cargo.toml" || name == "architecture.contract.json"
+        })
+}
+
+/// Validate an explicitly requested `--head` revision (AA-R02).
+///
+/// The reported SHA must be the commit the working tree actually is, and the
+/// tree must not carry content the analyzer would read on top of it:
+/// - the revision must resolve;
+/// - it must equal the checked-out `HEAD`;
+/// - tracked modifications and untracked analyzed files are rejected because
+///   the analyzed content is then not the reported commit.
+fn resolve_explicit_head(manifest: &Path, rev: &str) -> Result<HeadEvidence, String> {
+    let dir = head_dir(manifest);
+    let expression = format!("{rev}^{{commit}}");
+    let resolved = git_stdout(dir, &["rev-parse", "--verify", &expression]).map_err(|_| {
+        format!(
+            "head-unresolved: could not resolve '{rev}' in {}",
+            dir.display()
+        )
+    })?;
+    if !is_full_lower_hex(&resolved) {
+        return Err(format!(
+            "head-unresolved: git returned a non-SHA for '{rev}' in {}",
+            dir.display()
+        ));
+    }
+    let worktree = git_stdout(dir, &["rev-parse", "--verify", "HEAD^{commit}"])
+        .map_err(|_| format!("head-unresolved: no git HEAD in {}", dir.display()))?;
+    if resolved != worktree {
+        return Err(format!(
+            "head-mismatch: '{rev}' resolves to {resolved} but the working tree is at {worktree}"
+        ));
+    }
+    let status = git_stdout(dir, &["status", "--porcelain", "--untracked-files=all"])?;
+    check_tracked_status(&status, &worktree)?;
+    for line in status.lines() {
+        if line.starts_with("?? ") {
+            let path = Path::new(line.get(3..).unwrap_or("").trim());
+            if would_be_analyzed(path) {
+                return Err(format!(
+                    "head-dirty: untracked analyzed file '{}' is not part of commit {worktree}",
+                    path.display()
+                ));
+            }
+        }
+    }
+    Ok(HeadEvidence {
+        requested: Some(rev.to_string()),
+        resolved: Some(resolved),
+        base: None,
+    })
+}
+
+fn git_paths_succeed(dir: &Path, args: &[&str], paths: &[PathBuf]) -> bool {
+    let mut command = std::process::Command::new("git");
+    command
+        .arg("-C")
+        .arg(dir)
+        // Treat every path literally: a filename starting with ':' or
+        // containing glob characters is not pathspec magic.
+        .env("GIT_LITERAL_PATHSPECS", "1")
+        .args(args);
+    for path in paths {
+        command.arg(path);
+    }
+    command
+        .output()
+        .map(|output| output.status.success())
+        .unwrap_or(false)
+}
+
+/// Reject tracked files that are modified or deleted (staged or unstaged).
+/// Untracked entries are handled separately: only ones the analyzer reads are
+/// relevant, and ignore status is deliberately not consulted.
+fn check_tracked_status(status: &str, worktree: &str) -> Result<(), String> {
+    for line in status.lines() {
+        if line.trim().is_empty() || line.starts_with("?? ") {
+            continue;
+        }
+        return Err(format!(
+            "head-dirty: tracked changes in the working tree; analyzed content is not commit {worktree}"
+        ));
+    }
+    Ok(())
+}
+
+fn check_tracked_worktree(dir: &Path, worktree: &str) -> Result<(), String> {
+    let status = git_stdout(dir, &["status", "--porcelain", "--untracked-files=all"])?;
+    check_tracked_status(&status, worktree)
+}
+
+/// Verify that every source file the analyzer actually read is tracked at
+/// HEAD and unmodified (AA-R02-F1).
+///
+/// Git ignore status is deliberately irrelevant: `walkdir` reads ignored
+/// files too, so an ignored-but-analyzed file is not part of the commit. Paths
+/// are passed as argv (never parsed from quoted porcelain output), so
+/// Japanese names, spaces and other escapable characters compare exactly.
+fn verify_analyzed_files(
+    manifest: &Path,
+    files: &std::collections::BTreeSet<PathBuf>,
+) -> Result<(), String> {
+    let dir = head_dir(manifest);
+    let root =
+        std::fs::canonicalize(dir).unwrap_or_else(|_| architecture_analyzer::normalize_path(dir));
+    let mut relatives = Vec::new();
+    for file in files {
+        // cargo may canonicalize through symlinks (e.g. macOS /tmp); compare
+        // canonical forms so a legitimate file is not reported as outside.
+        let canonical = std::fs::canonicalize(file).unwrap_or_else(|_| file.clone());
+        let relative = canonical.strip_prefix(&root).map_err(|_| {
+            format!(
+                "head-dirty: analyzed file '{}' is outside the workspace",
+                file.display()
+            )
+        })?;
+        if !relative.as_os_str().is_empty() {
+            relatives.push(relative.to_path_buf());
+        }
+    }
+    if relatives.is_empty() {
+        return Ok(());
+    }
+
+    // Fast path: two argv checks over the whole set.
+    if git_paths_succeed(dir, &["ls-files", "--error-unmatch", "--"], &relatives)
+        && git_paths_succeed(dir, &["diff", "--quiet", "HEAD", "--"], &relatives)
+    {
+        return Ok(());
+    }
+
+    // Slow path: name the first offending file precisely.
+    for relative in &relatives {
+        let one = std::slice::from_ref(relative);
+        if !git_paths_succeed(dir, &["ls-files", "--error-unmatch", "--"], one) {
+            return Err(format!(
+                "head-dirty: analyzed file '{}' is not tracked at HEAD",
+                relative.display()
+            ));
+        }
+        if !git_paths_succeed(dir, &["diff", "--quiet", "HEAD", "--"], one) {
+            return Err(format!(
+                "head-dirty: analyzed file '{}' is modified in the working tree",
+                relative.display()
+            ));
+        }
+    }
+    Err("head-dirty: analyzed files do not match HEAD".to_string())
+}
+
+fn resolve_head(manifest: &Path, requested: Option<&str>) -> (HeadEvidence, Option<String>) {
+    let rev = requested.unwrap_or("HEAD");
+    let dir = head_dir(manifest);
     let expression = format!("{rev}^{{commit}}");
     let output = std::process::Command::new("git")
         .arg("-C")
@@ -754,11 +947,7 @@ fn resolve_head(manifest: &Path, requested: Option<&str>) -> (HeadEvidence, Opti
     match output {
         Ok(output) if output.status.success() => {
             let sha = String::from_utf8_lossy(&output.stdout).trim().to_string();
-            let is_full_lower_hex = sha.len() == 40
-                && sha
-                    .chars()
-                    .all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase());
-            if is_full_lower_hex {
+            if is_full_lower_hex(&sha) {
                 (
                     HeadEvidence {
                         requested: Some(rev.to_string()),
@@ -816,6 +1005,20 @@ fn cmd_check(
             return emit_error_envelope(cli, format, head.as_deref(), &message, duration_ms);
         }
     };
+    // An explicit --head is a claim about the analyzed tree, so validate it
+    // before analyzing: it must resolve, equal the checked-out HEAD, and the
+    // worktree must not carry content the analyzer would read on top of it.
+    // The default (no --head) path keeps its historical behavior.
+    let explicit_head = match head.as_deref() {
+        Some(rev) => match resolve_explicit_head(&loaded.manifest, rev) {
+            Ok(evidence) => Some(evidence),
+            Err(message) => {
+                let duration_ms = started.elapsed().as_millis() as u64;
+                return emit_error_envelope(cli, format, Some(rev), &message, duration_ms);
+            }
+        },
+        None => None,
+    };
     let run = match analyze(&loaded, strict) {
         Ok(run) => run,
         Err(message) => {
@@ -853,15 +1056,41 @@ fn cmd_check(
         .any(|diagnostic| diagnostic.severity == Severity::Error);
 
     // HEAD is evidence, not a gate policy: it is only collected when the
-    // caller asked for it (report/metrics) or supplied `--head`. The gate
-    // rejects a null/mismatched head when it requires one.
+    // caller asked for it (report/metrics) or supplied `--head`. An explicit
+    // head was already validated above; the gate also rejects a
+    // null/mismatched head when it requires one.
     let needs_evidence =
         matches!(format, Format::JsonReport) || metrics_out.is_some() || head.is_some();
-    let (head_evidence, head_reason) = if needs_evidence {
-        resolve_head(&loaded.manifest, head.as_deref())
+    let (mut head_evidence, mut head_reason) = if let Some(evidence) = explicit_head {
+        (evidence, None)
+    } else if needs_evidence {
+        resolve_head(&loaded.manifest, None)
     } else {
         (HeadEvidence::default(), None)
     };
+
+    // AA-R02-F1: HEAD evidence may only be presented when the files the
+    // analyzer actually read are tracked at HEAD and unmodified. An explicit
+    // --head stays strict (exit 2); the default path keeps its exit code but
+    // clears the evidence so a gate requiring HEAD is non-PASS.
+    if head.is_some() {
+        if let Err(message) = verify_analyzed_files(&loaded.manifest, &run.analyzed_files) {
+            let duration_ms = started.elapsed().as_millis() as u64;
+            return emit_error_envelope(cli, format, head.as_deref(), &message, duration_ms);
+        }
+    } else if head_evidence.resolved.is_some() {
+        // AA-R02-F2: a tracked deletion or manifest change can remove files
+        // from (or change) the analyzed set, so the analyzed-set check alone
+        // cannot see it. Reuse the explicit path's tracked-change check; the
+        // default path keeps its exit code and only drops HEAD evidence.
+        let worktree = head_evidence.resolved.clone().unwrap_or_default();
+        let verification = check_tracked_worktree(head_dir(&loaded.manifest), &worktree)
+            .and_then(|()| verify_analyzed_files(&loaded.manifest, &run.analyzed_files));
+        if let Err(message) = verification {
+            head_evidence = HeadEvidence::default();
+            head_reason = Some(message);
+        }
+    }
 
     let no_target = run.coverage.analyzed_targets == 0 && !has_errors;
     let state = if no_target {
@@ -922,7 +1151,7 @@ fn cmd_check(
         status,
         exit_code: i32::from(exit_code),
         duration_ms,
-        files_analyzed: run.files_analyzed,
+        files_analyzed: run.analyzed_files.len() as u64,
         coverage_diff,
     };
 

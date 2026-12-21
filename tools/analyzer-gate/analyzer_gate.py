@@ -52,6 +52,7 @@ RESULT_WRONG_TOOL = "result-wrong-tool"
 RESULT_INVALID_STATUS = "result-invalid-status"
 RESULT_SKIP = "result-skip"
 RESULT_ERROR = "result-error"
+RESULT_FAIL = "result-fail"
 RESULT_HEAD_MISSING = "result-head-missing"
 RESULT_HEAD_MISMATCH = "result-head-mismatch"
 RESULT_CONTRACT_TAMPERED = "result-contract-tampered"
@@ -210,14 +211,16 @@ def evaluate(analyzer: dict[str, Any], expected_head: str | None) -> tuple[Any, 
     elif outcome != derive_outcome(state, check_result):
         reasons.append(RESULT_INVALID_STATUS)
 
-    # Rule 5: ERROR/SKIP fail a *required* analyzer. `allow_skip` can
+    # Rule 5: ERROR/SKIP/FAIL fail a *required* analyzer. `allow_skip` can
     # additionally permit SKIP for a required one; `required: false` already
-    # makes the analyzer optional, so its SKIP is allowed regardless.
+    # makes the analyzer optional, so its SKIP (and FAIL) is allowed.
     if analyzer["required"]:
         if outcome == "ERROR":
             reasons.append(RESULT_ERROR)
         elif outcome == "SKIP" and not analyzer["allow_skip"]:
             reasons.append(RESULT_SKIP)
+        elif outcome == "FAIL":
+            reasons.append(RESULT_FAIL)
 
     head = envelope.get("head")
     if not isinstance(head, dict):
