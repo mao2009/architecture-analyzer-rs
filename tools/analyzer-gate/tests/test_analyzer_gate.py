@@ -176,6 +176,33 @@ class GateTest(unittest.TestCase):
         self.assertEqual(code, 1)
         self.assertIn("result-invalid-status", self.reasons(report))
 
+    def test_outcome_derivation_mismatch_is_rejected(self) -> None:
+        # state/result say ERROR but outcome claims PASS and exit 0: every
+        # individual value is in-vocabulary, so only the derivation check
+        # can catch it.
+        inconsistent = envelope(
+            outcome="PASS",
+            status={"state": "error", "result": "not-evaluated", "reason": "boom"},
+            exit_code=0,
+        )
+        result = self.fake_analyzer("derive", inconsistent)
+        code, report, _ = self.run_gate([self.analyzer(result)])
+        self.assertEqual(code, 1)
+        self.assertIn("result-invalid-status", self.reasons(report))
+
+    def test_skipped_state_result_pair_follows_section_three(self) -> None:
+        # §3 defines skipped -> SKIP for *any* result, so this pair is legal
+        # (the gate invents no stricter pairing). An outcome that contradicts
+        # the derivation is still rejected by the test above.
+        skipped = envelope(
+            outcome="SKIP",
+            status={"state": "skipped", "result": "pass", "reason": "not run"},
+        )
+        result = self.fake_analyzer("skip-pair", skipped)
+        code, report, _ = self.run_gate([self.analyzer(result, allow_skip=True)])
+        self.assertEqual(code, 0, report)
+        self.assertEqual(report["reasons"], [])
+
     def test_required_skip_fails_unless_allowed(self) -> None:
         skipped = envelope(
             outcome="SKIP",

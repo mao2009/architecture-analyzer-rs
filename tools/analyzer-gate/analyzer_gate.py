@@ -145,6 +145,25 @@ def load_config(path: str) -> dict[str, Any]:
     return {"expected_head": expected_head, "analyzers": analyzers}
 
 
+def derive_outcome(state: str, result: str) -> str:
+    """Outcome implied by state x result (common contract §3).
+
+    `executed + not-evaluated` is absent from the §3 table; it maps to ERROR
+    so it can never read as PASS (mirrors `Outcome::derive` in
+    `architecture-analyzer`).
+    """
+    if state == "error":
+        return "ERROR"
+    if state in {"skipped", "not-applicable"}:
+        return "SKIP"
+    if result == "fail":
+        return "FAIL"
+    if result == "pass":
+        return "PASS"
+    # executed + not-evaluated (or an unknown pair): fail closed.
+    return "ERROR"
+
+
 def evaluate(analyzer: dict[str, Any], expected_head: str | None) -> tuple[Any, list[str]]:
     """Apply rules 1-8 and 10-11 to one analyzer envelope."""
     reasons: list[str] = []
@@ -168,15 +187,16 @@ def evaluate(analyzer: dict[str, Any], expected_head: str | None) -> tuple[Any, 
     if not isinstance(tool, dict) or tool.get("name") != analyzer["id"]:
         reasons.append(RESULT_WRONG_TOOL)
 
-    # Rule 4: status/outcome vocabulary.
+    # Rule 4: status/outcome vocabulary *and* outcome derivation. An
+    # envelope may not claim PASS while its state/result say ERROR (or any
+    # other contradictory combination).
     status = envelope.get("status")
     outcome = envelope.get("outcome")
-    if (
-        not isinstance(status, dict)
-        or status.get("state") not in STATES
-        or status.get("result") not in RESULTS
-        or outcome not in OUTCOMES
-    ):
+    state = status.get("state") if isinstance(status, dict) else None
+    check_result = status.get("result") if isinstance(status, dict) else None
+    if state not in STATES or check_result not in RESULTS or outcome not in OUTCOMES:
+        reasons.append(RESULT_INVALID_STATUS)
+    elif outcome != derive_outcome(state, check_result):
         reasons.append(RESULT_INVALID_STATUS)
 
     # Rule 5: required analyzers must not ERROR or SKIP.

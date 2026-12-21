@@ -218,7 +218,9 @@ Fail-closed rules (all reasons are listed, never just the first):
 1. envelope file missing / not JSON -> `result-missing` / `result-corrupt`
 2. unknown `schema_version` -> `result-unknown-schema`
 3. `tool.name` != configured `id` -> `result-wrong-tool`
-4. missing or out-of-vocabulary `status`/`outcome` -> `result-invalid-status`
+4. missing or out-of-vocabulary `status`/`outcome`, or `outcome` is not the
+   derivation of `status.state` x `status.result` (§3) ->
+   `result-invalid-status`
 5. required analyzer with outcome `ERROR` / `SKIP` -> `result-error` /
    `result-skip` (`SKIP` allowed only with `allow_skip: true`)
 6. expected head set and `head.resolved` null or different ->
@@ -233,6 +235,12 @@ Fail-closed rules (all reasons are listed, never just the first):
 The gate prints a JSON report to stdout and a human summary to stderr:
 `{outcome, exit_code, analyzers:[{id, outcome, reasons[]}], reasons[]}`.
 Exit codes: `0` PASS, `1` FAIL, `2` configuration error.
+
+Rule 4 validates the state/result pair through the §3 derivation. Note that
+§3 defines `skipped`/`not-applicable` -> `SKIP` for *any* result, so a
+`skipped` + `pass` pair with `outcome: SKIP` is accepted; the gate does not
+invent a stricter pairing rule than the shared contract. A contradictory
+`outcome` (e.g. `state:error` + `outcome:PASS`) is rejected.
 
 The gate is provisional in-repo tooling. Creating a shared cross-analyzer
 repository is an Owner decision (Issue #68) and is not done here.
