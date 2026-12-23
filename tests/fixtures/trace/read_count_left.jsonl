@@ -1,0 +1,7 @@
+{"type":"mmio","addr":54527360,"value":16,"width":4,"access":"write","pc":50350876}
+{"type":"mmio","addr":54527360,"value":0,"width":4,"access":"write","pc":50350876}
+{"type":"mmio","addr":54527360,"value":2,"width":4,"access":"write","pc":50350876}
+{"type":"mmio","addr":54527360,"value":0,"width":4,"access":"write","pc":50350876}
+{"type":"mmio","addr":54527360,"value":1,"width":4,"access":"write","pc":50350876}
+{"type":"mmio","addr":54527360,"value":0,"width":4,"access":"write","pc":50350876}
+{"type":"mmio","addr":54527360,"value":0,"width":4,"access":"write","pc":50350876}

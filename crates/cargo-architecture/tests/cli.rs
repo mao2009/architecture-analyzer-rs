@@ -1787,3 +1787,89 @@ fn init_multi_member_git_workspace(tag: &str) -> PathBuf {
     git(&dir, &["commit", "-q", "-m", "A"]);
     dir
 }
+
+#[test]
+fn trace_diff_localizes_dipir_abort_to_fifo_access() {
+    let left = fixture("trace/dipir_abort_left.jsonl");
+    let right = fixture("trace/dipir_abort_right.jsonl");
+    let (code, stdout, stderr) = run(&[
+        "trace-diff",
+        "--left",
+        left.to_str().unwrap(),
+        "--right",
+        right.to_str().unwrap(),
+        "--domain",
+        "xbus",
+    ]);
+    assert_eq!(code, 1, "stdout: {stdout}\nstderr: {stderr}");
+    assert!(stdout.contains("xbus_cmd"), "{stdout}");
+    assert!(stdout.contains("state.dipir_current"), "{stdout}");
+    assert!(stdout.contains("left:  true"), "{stdout}");
+    assert!(stdout.contains("right: false"), "{stdout}");
+}
+
+#[test]
+fn trace_diff_localizes_read_count_byte() {
+    let left = fixture("trace/read_count_left.jsonl");
+    let right = fixture("trace/read_count_right.jsonl");
+    let (code, stdout, _) = run(&[
+        "trace-diff",
+        "--left",
+        left.to_str().unwrap(),
+        "--right",
+        right.to_str().unwrap(),
+        "--domain",
+        "xbus",
+        "--format",
+        "json",
+    ]);
+    assert_eq!(code, 1, "{stdout}");
+    let report: serde_json::Value = serde_json::from_str(&stdout).expect("valid JSON report");
+    assert_eq!(report["divergence"]["event"], "xbus_cmd");
+    assert_eq!(report["divergence"]["field"]["path"], "sector_count");
+    assert_eq!(report["divergence"]["field"]["left"], "65536");
+    assert_eq!(report["divergence"]["field"]["right"], "1");
+}
+
+#[test]
+fn trace_diff_identical_traces_exit_zero() {
+    let trace = fixture("trace/read_count_left.jsonl");
+    let (code, stdout, _) = run(&[
+        "trace-diff",
+        "--left",
+        trace.to_str().unwrap(),
+        "--right",
+        trace.to_str().unwrap(),
+        "--domain",
+        "xbus",
+    ]);
+    assert_eq!(code, 0, "{stdout}");
+    assert!(stdout.contains("no semantic divergence"), "{stdout}");
+}
+
+#[test]
+fn trace_diff_json_reports_invariant_findings_without_divergence() {
+    let trace = fixture("trace/dipir_abort_left.jsonl");
+    let (code, stdout, stderr) = run(&[
+        "trace-diff",
+        "--left",
+        trace.to_str().unwrap(),
+        "--right",
+        trace.to_str().unwrap(),
+        "--domain",
+        "xbus",
+        "--format",
+        "json",
+    ]);
+    assert_eq!(code, 0, "stdout: {stdout}\nstderr: {stderr}");
+    let report: serde_json::Value = serde_json::from_str(&stdout).expect("valid JSON report");
+    assert!(report["divergence"].is_null(), "{report}");
+    assert_eq!(
+        report["left_violations"][0]["rule"],
+        "fifo_access_while_dipir_current"
+    );
+    assert_eq!(
+        report["right_violations"][0]["rule"],
+        "fifo_access_while_dipir_current"
+    );
+}
