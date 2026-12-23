@@ -13,14 +13,15 @@
 //! Timing-only fields (`cycle`, `t`, `timestamp`, ...) are not in the event
 //! model, so they are ignored on input. See `docs/trace-diff.md`.
 
+pub mod arm;
 pub mod diff;
 pub mod event;
 pub mod xbus;
 
-pub use diff::{diff_events, Divergence, DivergenceKind, FieldDiff, TraceDiffReport};
+pub use diff::{diff_events, Divergence, DivergenceKind, FieldDiff, TraceDiffReport, Violation};
 pub use event::{
-    ArmEvent, DipirEvent, ExceptionEvent, MmioAccess, MmioEvent, Msf, ResetEvent, TraceEvent,
-    XbusCmdEvent, XbusReplyEvent,
+    ArmEvent, DipirEvent, ExceptionEvent, MmioAccess, MmioEvent, Msf, NoiseEvent, ResetEvent,
+    TraceEvent, XbusCmdEvent, XbusReplyEvent,
 };
 
 use std::fs::File;
@@ -186,6 +187,9 @@ pub fn normalize(events: Vec<TraceEvent>) -> Vec<TraceEvent> {
                 dipir2 = dipir.dipir2;
                 emit_dipir_if_changed(&mut out, &mut last_dipir, dipir1, dipir2);
             }
+            // Non-deterministic events carry no machine state, so they must
+            // not break an in-flight FIFO command packet.
+            TraceEvent::Noise(_) => {}
             TraceEvent::XbusCmd(cmd) => {
                 flush_pending(&mut out, &mut pending);
                 out.push(TraceEvent::XbusCmd(xbus::decode_command(cmd.bytes, cmd.pc)));
@@ -223,7 +227,7 @@ fn emit_dipir_if_changed(
 /// True when an event belongs to the requested comparison domain.
 pub fn matches_domain(event: &TraceEvent, domain: Domain) -> bool {
     match domain {
-        Domain::All => true,
+        Domain::All => !event.is_nondeterministic(),
         Domain::Xbus => match event {
             TraceEvent::XbusCmd(_)
             | TraceEvent::XbusReply(_)
@@ -231,7 +235,7 @@ pub fn matches_domain(event: &TraceEvent, domain: Domain) -> bool {
             | TraceEvent::Reset(_)
             | TraceEvent::Exception(_) => true,
             TraceEvent::Mmio(mmio) => xbus::is_xbus_mmio(mmio.addr),
-            TraceEvent::Arm(_) => false,
+            TraceEvent::Arm(_) | TraceEvent::Noise(_) => false,
         },
         Domain::Arm => matches!(event, TraceEvent::Arm(_) | TraceEvent::Exception(_)),
         Domain::Mmio => matches!(

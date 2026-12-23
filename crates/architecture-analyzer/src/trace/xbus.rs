@@ -28,6 +28,10 @@ pub const DIPIR2_ADDR: u32 = XBUS_BASE + 0x414;
 pub const FIFO_CMD_START: u32 = XBUS_BASE + 0x580;
 /// End (exclusive) of the XBUS command FIFO.
 pub const FIFO_CMD_END: u32 = XBUS_BASE + 0x5C0;
+/// First address of the XBUS data FIFO.
+pub const FIFO_DATA_START: u32 = XBUS_BASE + 0x5C0;
+/// End (exclusive) of the XBUS data FIFO.
+pub const FIFO_DATA_END: u32 = XBUS_BASE + 0x600;
 
 /// DIPIR bit: media access is current (the device owns the bus).
 pub const DIPIR_CURRENT: u32 = 0x8000;
@@ -59,6 +63,55 @@ pub fn is_xbus_mmio(addr: u32) -> bool {
 /// True for a write that feeds one byte into the XBUS command FIFO.
 pub fn is_fifo_command_write(event: &MmioEvent) -> bool {
     event.access == MmioAccess::Write && (FIFO_CMD_START..FIFO_CMD_END).contains(&event.addr)
+}
+
+/// True when an address belongs to the XBUS command FIFO.
+pub fn is_fifo_command(addr: u32) -> bool {
+    (FIFO_CMD_START..FIFO_CMD_END).contains(&addr)
+}
+
+/// True when an address belongs to the XBUS data FIFO.
+pub fn is_fifo_data(addr: u32) -> bool {
+    (FIFO_DATA_START..FIFO_DATA_END).contains(&addr)
+}
+
+/// True when an address is any XBUS FIFO byte port.
+pub fn is_fifo(addr: u32) -> bool {
+    is_fifo_command(addr) || is_fifo_data(addr)
+}
+
+/// A decoded CLIO/XBUS MMIO location.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MmioRegion {
+    /// Device that owns the register (`clio`).
+    pub device: &'static str,
+    /// Register or FIFO name inside the device.
+    pub register: &'static str,
+}
+
+/// Decode a CLIO/XBUS MMIO address into a device and register name.
+///
+/// This is descriptive only: the diff aligns MMIO by address, and the decoded
+/// name is rendered for humans. Addresses outside the CLIO window return
+/// `None` rather than being guessed.
+pub fn decode_mmio(addr: u32) -> Option<MmioRegion> {
+    if !is_xbus_mmio(addr) {
+        return None;
+    }
+    let register = match addr {
+        CSTAT_ADDR => "cstat",
+        DIPIR1_ADDR => "dipir1",
+        DIPIR2_ADDR => "dipir2",
+        addr if is_fifo_command(addr) => "xbus_cmd_fifo",
+        addr if is_fifo_data(addr) => "xbus_data_fifo",
+        addr if (XBUS_BASE + 0x500..XBUS_BASE + 0x540).contains(&addr) => "xbus_select",
+        addr if (XBUS_BASE + 0x540..XBUS_BASE + 0x580).contains(&addr) => "xbus_poll",
+        _ => "reserved",
+    };
+    Some(MmioRegion {
+        device: "clio",
+        register,
+    })
 }
 
 /// The command byte carried by a FIFO write. The FIFO consumes the low byte

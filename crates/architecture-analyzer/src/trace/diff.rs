@@ -8,8 +8,8 @@
 
 use serde::Serialize;
 
-use super::event::{MmioAccess, TraceEvent};
-use super::{matches_domain, xbus, Domain};
+use super::event::TraceEvent;
+use super::{arm, matches_domain, xbus, Domain};
 
 /// How the first divergence was detected.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -43,6 +43,23 @@ impl FieldDiff {
     }
 }
 
+/// A state-machine invariant violated within a single trace.
+///
+/// Violations are informational findings about one side; they do not change
+/// the equivalence verdict, which stays a statement about the two traces
+/// relative to each other.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Violation {
+    /// Stable rule name (`fifo_access_while_dipir_current`, ...).
+    pub rule: &'static str,
+    /// Zero-based index into that side's action stream.
+    pub index: usize,
+    /// Rendered event that triggered the finding.
+    pub event: String,
+    /// Rule-specific detail (latch values, ...).
+    pub detail: String,
+}
+
 /// The first meaningful difference between two traces.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Divergence {
@@ -73,6 +90,12 @@ pub struct TraceDiffReport {
     pub domain: Domain,
     pub left_events: usize,
     pub right_events: usize,
+    /// Invariant findings in the left trace (never determines equivalence).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub left_violations: Vec<Violation>,
+    /// Invariant findings in the right trace (never determines equivalence).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub right_violations: Vec<Violation>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub divergence: Option<Divergence>,
 }
@@ -92,6 +115,8 @@ impl TraceDiffReport {
             self.left_events,
             self.right_events
         ));
+        render_violations(&mut out, "left", &self.left_violations);
+        render_violations(&mut out, "right", &self.right_violations);
         match &self.divergence {
             None => out.push_str("no semantic divergence\n"),
             Some(divergence) => {
@@ -136,6 +161,19 @@ impl TraceDiffReport {
     }
 }
 
+fn render_violations(out: &mut String, side: &str, violations: &[Violation]) {
+    if violations.is_empty() {
+        return;
+    }
+    out.push_str(&format!("{side} violations:\n"));
+    for violation in violations {
+        out.push_str(&format!(
+            "  [{}] {}: {} ({})\n",
+            violation.index, violation.rule, violation.event, violation.detail
+        ));
+    }
+}
+
 impl DivergenceKind {
     fn as_str(self) -> &'static str {
         match self {
@@ -156,11 +194,25 @@ struct TraceState {
     last_reset: Option<String>,
 }
 
-/// One non-state event plus the state in effect when it happened.
+/// One action unit plus the state in effect when it happened.
+///
+/// `events` holds the primary event first. XBUS replies that follow a command
+/// are attached to that command, so a command and its reply are compared as
+/// one transaction instead of two unrelated stream entries.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct ActionItem {
-    event: TraceEvent,
+    events: Vec<TraceEvent>,
     state: TraceState,
+}
+
+impl ActionItem {
+    fn primary(&self) -> &TraceEvent {
+        &self.events[0]
+    }
+
+    fn replies(&self) -> &[TraceEvent] {
+        &self.events[1..]
+    }
 }
 
 /// Coarse identity used for alignment. Payload fields stay out so that a
@@ -170,7 +222,6 @@ enum Identity {
     Arm,
     Mmio {
         addr: u32,
-        access: MmioAccess,
     },
     XbusCmd {
         opcode: u8,
@@ -184,15 +235,15 @@ enum Identity {
 fn identity(event: &TraceEvent) -> Identity {
     match event {
         TraceEvent::Arm(_) => Identity::Arm,
-        TraceEvent::Mmio(mmio) => Identity::Mmio {
-            addr: mmio.addr,
-            access: mmio.access,
-        },
+        // Direction stays out of the identity so a read replaced by a write
+        // at the same register is reported as `access: read != write`.
+        TraceEvent::Mmio(mmio) => Identity::Mmio { addr: mmio.addr },
         TraceEvent::XbusCmd(cmd) => Identity::XbusCmd { opcode: cmd.opcode },
         TraceEvent::XbusReply(_) => Identity::XbusReply,
         TraceEvent::Exception(_) => Identity::Exception,
-        // State events are folded before alignment and never reach here.
-        TraceEvent::Dipir(_) | TraceEvent::Reset(_) => Identity::State,
+        // State events are folded before alignment and never reach here;
+        // noise is dropped before alignment for the same reason.
+        TraceEvent::Dipir(_) | TraceEvent::Reset(_) | TraceEvent::Noise(_) => Identity::State,
     }
 }
 
@@ -215,7 +266,7 @@ fn apply_state(state: &mut TraceState, event: &TraceEvent) -> bool {
 
 fn actions(events: &[TraceEvent], domain: Domain) -> Vec<ActionItem> {
     let mut state = TraceState::default();
-    let mut out = Vec::new();
+    let mut out: Vec<ActionItem> = Vec::new();
     for event in events {
         if !matches_domain(event, domain) {
             continue;
@@ -223,8 +274,19 @@ fn actions(events: &[TraceEvent], domain: Domain) -> Vec<ActionItem> {
         if apply_state(&mut state, event) {
             continue;
         }
+        // A reply belongs to the command it follows: XBUS is a command/response
+        // bus and a reply has no meaning on its own. State and noise events do
+        // not break the pairing because they are not bus actions.
+        if let TraceEvent::XbusReply(reply) = event {
+            if let Some(command) = out.last_mut() {
+                if matches!(command.primary(), TraceEvent::XbusCmd(_)) {
+                    command.events.push(TraceEvent::XbusReply(reply.clone()));
+                    continue;
+                }
+            }
+        }
         out.push(ActionItem {
-            event: event.clone(),
+            events: vec![event.clone()],
             state: state.clone(),
         });
     }
@@ -268,11 +330,11 @@ pub fn diff_events(left: &[TraceEvent], right: &[TraceEvent], domain: Domain) ->
     let right_items = actions(right, domain);
     let left_ids: Vec<Identity> = left_items
         .iter()
-        .map(|item| identity(&item.event))
+        .map(|item| identity(item.primary()))
         .collect();
     let right_ids: Vec<Identity> = right_items
         .iter()
-        .map(|item| identity(&item.event))
+        .map(|item| identity(item.primary()))
         .collect();
     let pairs = lcs_pairs(&left_ids, &right_ids);
 
@@ -294,7 +356,7 @@ pub fn diff_events(left: &[TraceEvent], right: &[TraceEvent], domain: Domain) ->
                 kind: DivergenceKind::Field,
                 left_index: Some(left_index),
                 right_index: Some(right_index),
-                event: left_items[left_index].event.kind().to_string(),
+                event: left_items[left_index].primary().kind().to_string(),
                 field: Some(field),
                 left: Some(render_item(&left_items[left_index])),
                 right: Some(render_item(&right_items[right_index])),
@@ -331,7 +393,45 @@ fn report(
         domain,
         left_events: left_items.len(),
         right_events: right_items.len(),
+        left_violations: violations(left_items),
+        right_violations: violations(right_items),
         divergence,
+    }
+}
+
+/// Per-trace invariant findings. These describe one side in isolation and do
+/// not participate in the equivalence verdict.
+fn violations(items: &[ActionItem]) -> Vec<Violation> {
+    let mut out = Vec::new();
+    for (index, item) in items.iter().enumerate() {
+        if item.state.dipir_current && is_fifo_access(item.primary()) {
+            out.push(Violation {
+                rule: "fifo_access_while_dipir_current",
+                index,
+                event: render_event(item.primary()),
+                detail: format!(
+                    "dipir1={:#010x} dipir2={:#010x}",
+                    item.state.dipir1, item.state.dipir2
+                ),
+            });
+        }
+        if matches!(item.primary(), TraceEvent::XbusReply(_)) {
+            out.push(Violation {
+                rule: "reply_without_command",
+                index,
+                event: render_event(item.primary()),
+                detail: "XBUS reply is not attached to a preceding command".to_string(),
+            });
+        }
+    }
+    out
+}
+
+fn is_fifo_access(event: &TraceEvent) -> bool {
+    match event {
+        TraceEvent::XbusCmd(_) => true,
+        TraceEvent::Mmio(mmio) => xbus::is_fifo(mmio.addr),
+        _ => false,
     }
 }
 
@@ -353,7 +453,11 @@ fn gap_divergence(
             kind: DivergenceKind::EventMismatch,
             left_index: Some(left_start),
             right_index: Some(right_start),
-            event: format!("{} vs {}", left_item.event.kind(), right_item.event.kind()),
+            event: format!(
+                "{} vs {}",
+                left_item.primary().kind(),
+                right_item.primary().kind()
+            ),
             field: compare_item(left_item, right_item),
             left: Some(render_item(left_item)),
             right: Some(render_item(right_item)),
@@ -366,7 +470,7 @@ fn gap_divergence(
             kind: DivergenceKind::LeftOnly,
             left_index: Some(left_start),
             right_index: None,
-            event: item.event.kind().to_string(),
+            event: item.primary().kind().to_string(),
             field: None,
             left: Some(render_item(item)),
             right: None,
@@ -379,7 +483,7 @@ fn gap_divergence(
             kind: DivergenceKind::RightOnly,
             left_index: None,
             right_index: Some(right_start),
-            event: item.event.kind().to_string(),
+            event: item.primary().kind().to_string(),
             field: None,
             left: None,
             right: Some(render_item(item)),
@@ -397,7 +501,32 @@ fn context(items: &[ActionItem], end: usize) -> Vec<String> {
 }
 
 fn compare_item(left: &ActionItem, right: &ActionItem) -> Option<FieldDiff> {
-    compare_event(&left.event, &right.event).or_else(|| compare_state(&left.state, &right.state))
+    compare_event(left.primary(), right.primary())
+        .or_else(|| compare_replies(left.replies(), right.replies()))
+        .or_else(|| compare_state(&left.state, &right.state))
+}
+
+/// Compare the replies attached to an aligned command transaction.
+fn compare_replies(left: &[TraceEvent], right: &[TraceEvent]) -> Option<FieldDiff> {
+    if left.len() != right.len() {
+        return Some(FieldDiff::new(
+            "reply.count",
+            left.len().to_string(),
+            right.len().to_string(),
+        ));
+    }
+    for (index, (left, right)) in left.iter().zip(right).enumerate() {
+        let (TraceEvent::XbusReply(left), TraceEvent::XbusReply(right)) = (left, right) else {
+            return None;
+        };
+        if let Some(field) =
+            compare_bytes(&format!("reply[{index}].bytes"), &left.bytes, &right.bytes)
+                .or_else(|| compare_opt_hex(&format!("reply[{index}].pc"), &left.pc, &right.pc))
+        {
+            return Some(field);
+        }
+    }
+    None
 }
 
 fn compare_event(left: &TraceEvent, right: &TraceEvent) -> Option<FieldDiff> {
@@ -429,10 +558,33 @@ fn compare_event(left: &TraceEvent, right: &TraceEvent) -> Option<FieldDiff> {
         (TraceEvent::Reset(a), TraceEvent::Reset(b)) => compare_display("kind", &a.kind, &b.kind)
             .or_else(|| compare_opt_hex("pc", &a.pc, &b.pc)),
         (TraceEvent::Exception(a), TraceEvent::Exception(b)) => {
+            let left_return =
+                a.lr.and_then(|lr| arm::exception_return_address(&a.kind, lr, a.cpsr));
+            let right_return =
+                b.lr.and_then(|lr| arm::exception_return_address(&b.kind, lr, b.cpsr));
             compare_display("kind", &a.kind, &b.kind)
                 .or_else(|| compare_hex32("fault_pc", a.fault_pc, b.fault_pc))
                 .or_else(|| compare_opt_hex("lr", &a.lr, &b.lr))
+                .or_else(|| compare_opt_hex("return_addr", &left_return, &right_return))
+                .or_else(|| {
+                    compare_opt_str(
+                        "mode",
+                        a.cpsr.map(arm::mode_name),
+                        b.cpsr.map(arm::mode_name),
+                    )
+                })
+                .or_else(|| {
+                    compare_opt_str(
+                        "saved_mode",
+                        a.spsr.map(arm::mode_name),
+                        b.spsr.map(arm::mode_name),
+                    )
+                })
                 .or_else(|| compare_opt_hex("cpsr", &a.cpsr, &b.cpsr))
+                .or_else(|| compare_opt_hex("spsr", &a.spsr, &b.spsr))
+        }
+        (TraceEvent::Noise(a), TraceEvent::Noise(b)) => {
+            compare_display("class", &a.class, &b.class)
         }
         _ => Some(FieldDiff::new("event.type", left.kind(), right.kind())),
     }
@@ -479,6 +631,11 @@ fn compare_option(path: &str, left: &Option<String>, right: &Option<String>) -> 
     })
 }
 
+fn compare_opt_str(path: &str, left: Option<&str>, right: Option<&str>) -> Option<FieldDiff> {
+    (left != right)
+        .then(|| FieldDiff::new(path, left.unwrap_or("<none>"), right.unwrap_or("<none>")))
+}
+
 fn compare_bytes(path: &str, left: &[u8], right: &[u8]) -> Option<FieldDiff> {
     (left != right).then(|| FieldDiff::new(path, format_bytes(left), format_bytes(right)))
 }
@@ -499,11 +656,13 @@ fn format_opt_hex(value: Option<u32>) -> String {
 }
 
 fn render_item(item: &ActionItem) -> String {
-    format!(
-        "{} [{}]",
-        render_event(&item.event),
-        render_state(&item.state)
-    )
+    let events = item
+        .events
+        .iter()
+        .map(render_event)
+        .collect::<Vec<_>>()
+        .join("; ");
+    format!("{events} [{}]", render_state(&item.state))
 }
 
 fn render_event(event: &TraceEvent) -> String {
@@ -512,14 +671,19 @@ fn render_event(event: &TraceEvent) -> String {
             "arm pc={:#010x} lr={:#010x} cpsr={:#010x} mode={}",
             arm.pc, arm.lr, arm.cpsr, arm.mode
         ),
-        TraceEvent::Mmio(mmio) => format!(
-            "mmio {} addr={:#010x} value={:#010x} width={} pc={:#010x}",
-            mmio.access.as_str(),
-            mmio.addr,
-            mmio.value,
-            mmio.width,
-            mmio.pc
-        ),
+        TraceEvent::Mmio(mmio) => {
+            let region = xbus::decode_mmio(mmio.addr)
+                .map(|region| format!(" {}.{}", region.device, region.register))
+                .unwrap_or_default();
+            format!(
+                "mmio {} addr={:#010x}{region} value={:#010x} width={} pc={:#010x}",
+                mmio.access.as_str(),
+                mmio.addr,
+                mmio.value,
+                mmio.width,
+                mmio.pc
+            )
+        }
         TraceEvent::XbusCmd(cmd) => format!(
             "xbus_cmd opcode={:#04x} msf={:02}:{:02}:{:02} sector_count={} bytes=[{}]",
             cmd.opcode,
@@ -540,9 +704,14 @@ fn render_event(event: &TraceEvent) -> String {
             format!("reset kind={} pc={}", reset.kind, format_opt_hex(reset.pc))
         }
         TraceEvent::Exception(exception) => format!(
-            "exception kind={} fault_pc={:#010x}",
-            exception.kind, exception.fault_pc
+            "exception kind={} fault_pc={:#010x} lr={} cpsr={} spsr={}",
+            exception.kind,
+            exception.fault_pc,
+            format_opt_hex(exception.lr),
+            format_opt_hex(exception.cpsr),
+            format_opt_hex(exception.spsr)
         ),
+        TraceEvent::Noise(noise) => format!("noise class={}", noise.class),
     }
 }
 

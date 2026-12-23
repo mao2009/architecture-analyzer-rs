@@ -25,6 +25,12 @@ pub enum TraceEvent {
     Reset(ResetEvent),
     /// An ARM exception (data abort, prefetch abort, IRQ, ...).
     Exception(ExceptionEvent),
+    /// A non-deterministic event (timing, PRNG, host I/O, ...).
+    ///
+    /// These carry no emulated-machine meaning, so the diff ignores them.
+    /// `class` is an open vocabulary: a front end labels the source
+    /// (`timing`, `prng`, `host_io`, ...) and the analyzer never compares it.
+    Noise(NoiseEvent),
 }
 
 impl TraceEvent {
@@ -38,7 +44,13 @@ impl TraceEvent {
             TraceEvent::Dipir(_) => "dipir",
             TraceEvent::Reset(_) => "reset",
             TraceEvent::Exception(_) => "exception",
+            TraceEvent::Noise(_) => "noise",
         }
+    }
+
+    /// True when the event is non-deterministic and must never be compared.
+    pub fn is_nondeterministic(&self) -> bool {
+        matches!(self, TraceEvent::Noise(_))
     }
 }
 
@@ -143,4 +155,19 @@ pub struct ExceptionEvent {
     pub lr: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cpsr: Option<u32>,
+    /// Saved program status of the faulting context (the handler's SPSR).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub spsr: Option<u32>,
+}
+
+/// A non-deterministic source event. The payload is intentionally empty: only
+/// the fact that the event is noise matters, and `class` is documentation.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NoiseEvent {
+    #[serde(default = "default_noise_class")]
+    pub class: String,
+}
+
+fn default_noise_class() -> String {
+    "nondeterministic".to_string()
 }

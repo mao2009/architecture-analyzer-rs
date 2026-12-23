@@ -1846,3 +1846,30 @@ fn trace_diff_identical_traces_exit_zero() {
     assert_eq!(code, 0, "{stdout}");
     assert!(stdout.contains("no semantic divergence"), "{stdout}");
 }
+
+#[test]
+fn trace_diff_json_reports_invariant_findings_without_divergence() {
+    let trace = fixture("trace/dipir_abort_left.jsonl");
+    let (code, stdout, stderr) = run(&[
+        "trace-diff",
+        "--left",
+        trace.to_str().unwrap(),
+        "--right",
+        trace.to_str().unwrap(),
+        "--domain",
+        "xbus",
+        "--format",
+        "json",
+    ]);
+    assert_eq!(code, 0, "stdout: {stdout}\nstderr: {stderr}");
+    let report: serde_json::Value = serde_json::from_str(&stdout).expect("valid JSON report");
+    assert!(report["divergence"].is_null(), "{report}");
+    assert_eq!(
+        report["left_violations"][0]["rule"],
+        "fifo_access_while_dipir_current"
+    );
+    assert_eq!(
+        report["right_violations"][0]["rule"],
+        "fifo_access_while_dipir_current"
+    );
+}

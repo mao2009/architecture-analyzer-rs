@@ -45,7 +45,8 @@ fields are ignored, which is how timing-only fields (`cycle`, `t`,
 {"type":"xbus_reply","bytes":[16,0,0]}
 {"type":"dipir","dipir1":32768,"dipir2":0}
 {"type":"reset","kind":"clio_soft_reset_clear_dipir"}
-{"type":"exception","kind":"data_abort","fault_pc":50350876,"lr":50350884}
+{"type":"exception","kind":"data_abort","fault_pc":50350876,"lr":50350884,"cpsr":1610612947,"spsr":19}
+{"type":"noise","class":"timing"}
 ```
 
 | Type | Fields | Notes |
@@ -56,7 +57,8 @@ fields are ignored, which is how timing-only fields (`cycle`, `t`,
 | `xbus_reply` | `bytes`, optional `pc` | Variable-length status/data reply. |
 | `dipir` | `dipir1`, `dipir2` | State, not an action. |
 | `reset` | `kind`, optional `pc` | State, not an action. Open vocabulary. |
-| `exception` | `kind`, `fault_pc`, optional `lr`, `cpsr` | `fault_pc` is the trapping PC, not the handler entry. |
+| `exception` | `kind`, `fault_pc`, optional `lr`, `cpsr`, `spsr` | `fault_pc` is the trapping PC, not the handler entry. `spsr` is the saved status of the faulting context. |
+| `noise` | optional `class` | Non-deterministic event (timing, PRNG, host I/O, ...). Never compared. |
 
 `xbus_cmd` decoding is generic XBUS framing:
 
@@ -84,18 +86,29 @@ putting it in byte 6 decodes as 1. That difference is reported on the
 4. **Reset/resume state.** A CSTAT (`0x0340_0028`) write with the CLIO reset
    bits becomes a `reset` event (`clio_soft_reset`, `clio_clear_dipir`, or
    `clio_soft_reset_clear_dipir`). Other reset kinds pass through.
+5. **Noise passthrough.** `noise` events are kept but never take part in a
+   comparison, and they do not break an in-flight FIFO command packet.
 
 ## Alignment and divergence
 
 The diff uses a longest-common-subsequence alignment over a coarse identity:
 
 - `xbus_cmd`: opcode
-- `mmio`: address and direction
+- `mmio`: address (direction is compared as a field, so a read replaced by a
+  write at the same register reports `access: read != write`)
 - `xbus_reply`, `exception`, `arm`: event kind
 
 Payload fields are deliberately excluded from the identity, so a changed
 sector count stays attached to the same command instead of being reported as
 an unrelated insertion.
+
+`xbus_reply` events are paired with the command they follow: a command and its
+replies form one transaction, aligned and compared as a unit (`reply[0].bytes`,
+`reply.count`, ...). A reply with no preceding command stays a standalone
+action and is reported as a `reply_without_command` violation.
+
+`noise` events are dropped before alignment, so timing, PRNG, and host-I/O
+jitter never produces a divergence.
 
 `dipir` and `reset` events are folded into state attached to the next action:
 `dipir_current`, `dipir1`, `dipir2`, and `last_reset`. A FIFO access taken
@@ -108,6 +121,23 @@ The report contains the first divergence only, with:
 - the differing field path and both values,
 - rendered events and up to three preceding actions per side.
 
+MMIO events are rendered with their decoded CLIO register name
+(`clio.xbus_cmd_fifo`, `clio.dipir1`, ...). Exception comparison covers kind,
+fault PC, LR, the preferred return address derived from LR and the Thumb bit,
+the CPSR mode, the SPSR (saved) mode, and the raw CPSR/SPSR values.
+
+Each side is also checked for state-machine invariants, reported separately
+from the divergence:
+
+| Rule | Meaning |
+|---|---|
+| `fifo_access_while_dipir_current` | A command FIFO/data FIFO access while DIPIR `CURRENT` says the device owns the bus. |
+| `reply_without_command` | An XBUS reply that is not attached to a preceding command. |
+
+Violations are findings about one trace. They do not change the equivalence
+verdict or the exit code, which remain a statement about the two traces
+relative to each other.
+
 ## Limitations
 
 - Only the first divergence is reported.
@@ -116,11 +146,14 @@ The report contains the first divergence only, with:
 - Reset/DIPIR changes that are never followed by an action are not reported.
 - A reset does not synthesize DIPIR latch values: the trace must carry the
   resulting `dipir` event (or DIPIR register read) for state to change.
-- Commands and replies are compared as separate events; they are not paired
-  into transactions.
 - Unknown event `type`s are rejected (exit 2). Timing fields on known events
-  are ignored, but a distinct timing *event type* must be mapped by the front
-  end or dropped before diffing.
+  are ignored; a distinct timing/PRNG/host-I/O event type must be emitted as
+  `noise` (with a `class`) by the front end to be excluded.
+- Only the invariants listed above are checked. Reset/resume consistency and
+  sector-count consistency are surfaced as divergences between traces, not as
+  single-trace rules.
+- Exception return addresses assume the standard ARM preferred-return offsets
+  (data abort 8; other exceptions 4 in ARM state, 2 in Thumb state).
 - FIFO grouping requires consecutive command writes. Interleaved ARM or state
   events flush the partial packet back to individual MMIO events.
 - MMIO classification is address-range based (CLIO window `0x0340_0000` ..
@@ -134,5 +167,13 @@ Synthetic JSONL fixtures live in `tests/fixtures/trace/`:
   DIPIR `CURRENT` is set (left) versus after a CLIO clear-DIPIR reset (right).
 - `read_count_left.jsonl` / `read_count_right.jsonl` — READ count in byte 4
   versus byte 6.
+- `transaction_left.jsonl` / `transaction_right.jsonl` — same command with a
+  different reply payload.
+- `noise_left.jsonl` / `noise_right.jsonl` — identical FIFO packet interleaved
+  with different timing/PRNG/host-I/O noise.
+- `mmio_access_left.jsonl` / `mmio_access_right.jsonl` — read versus write at
+  the same CLIO register.
+- `exception_mode_left.jsonl` / `exception_mode_right.jsonl` — same IRQ with a
+  different CPSR mode.
 
 No BIOS or game data is required.

@@ -133,3 +133,182 @@ fn domain_filter_ignores_arm_noise() {
         "ARM event is a real difference"
     );
 }
+
+#[test]
+fn reply_is_paired_with_its_command() {
+    let report = diff_files(
+        &fixture("trace/transaction_left.jsonl"),
+        &fixture("trace/transaction_right.jsonl"),
+        Domain::Xbus,
+    )
+    .unwrap();
+    let divergence = report.divergence.expect("traces must diverge");
+    assert_eq!(divergence.event, "xbus_cmd");
+    assert_eq!(divergence.left_index, Some(0));
+    assert_eq!(divergence.right_index, Some(0));
+    let field = divergence.field.expect("a field must differ");
+    assert_eq!(field.path, "reply[0].bytes");
+    assert_eq!(field.left, "10 00 00");
+    assert_eq!(field.right, "10 00 01");
+}
+
+#[test]
+fn noise_events_are_ignored_and_do_not_split_fifo_packets() {
+    let left = normalize(parse_jsonl_file(&fixture("trace/noise_left.jsonl")).unwrap());
+    let right = normalize(parse_jsonl_file(&fixture("trace/noise_right.jsonl")).unwrap());
+    assert_eq!(
+        xbus_commands(&left).len(),
+        1,
+        "noise must not flush the FIFO"
+    );
+    assert_eq!(
+        xbus_commands(&right).len(),
+        1,
+        "noise must not flush the FIFO"
+    );
+    let report = diff_events(&left, &right, Domain::All);
+    assert!(report.is_equivalent(), "{report:?}");
+}
+
+#[test]
+fn noise_is_excluded_even_from_the_all_domain() {
+    let left = parse_jsonl(r#"{"type":"noise","class":"timing"}"#).unwrap();
+    let right = parse_jsonl(r#"{"type":"noise","class":"prng"}"#).unwrap();
+    assert!(diff_events(&left, &right, Domain::All).is_equivalent());
+}
+
+#[test]
+fn mmio_read_vs_write_is_a_field_diff_at_the_same_address() {
+    let report = diff_files(
+        &fixture("trace/mmio_access_left.jsonl"),
+        &fixture("trace/mmio_access_right.jsonl"),
+        Domain::Mmio,
+    )
+    .unwrap();
+    let divergence = report.divergence.expect("traces must diverge");
+    assert_eq!(divergence.event, "mmio");
+    let field = divergence.field.expect("a field must differ");
+    assert_eq!(field.path, "access");
+    assert_eq!(field.left, "read");
+    assert_eq!(field.right, "write");
+}
+
+#[test]
+fn mmio_device_decoding_names_clio_registers() {
+    use architecture_analyzer::trace::xbus;
+
+    let command = xbus::decode_mmio(0x0340_0580).expect("command FIFO is in the CLIO window");
+    assert_eq!(command.device, "clio");
+    assert_eq!(command.register, "xbus_cmd_fifo");
+    assert_eq!(
+        xbus::decode_mmio(0x0340_0410).map(|region| region.register),
+        Some("dipir1")
+    );
+    assert_eq!(
+        xbus::decode_mmio(0x0340_0540).map(|region| region.register),
+        Some("xbus_poll")
+    );
+    assert!(
+        xbus::decode_mmio(0x1000).is_none(),
+        "addresses outside the window are not guessed"
+    );
+}
+
+#[test]
+fn exception_mode_is_compared() {
+    let report = diff_files(
+        &fixture("trace/exception_mode_left.jsonl"),
+        &fixture("trace/exception_mode_right.jsonl"),
+        Domain::Arm,
+    )
+    .unwrap();
+    let divergence = report.divergence.expect("traces must diverge");
+    assert_eq!(divergence.event, "exception");
+    let field = divergence.field.expect("a field must differ");
+    assert_eq!(field.path, "mode");
+    assert_eq!(field.left, "irq");
+    assert_eq!(field.right, "svc");
+}
+
+#[test]
+fn exception_return_address_uses_thumb_offset() {
+    let left =
+        parse_jsonl(r#"{"type":"exception","kind":"irq","fault_pc":4096,"lr":4104,"cpsr":18}"#)
+            .unwrap();
+    let right =
+        parse_jsonl(r#"{"type":"exception","kind":"irq","fault_pc":4096,"lr":4104,"cpsr":50}"#)
+            .unwrap();
+    let report = diff_events(&left, &right, Domain::Arm);
+    let field = report
+        .divergence
+        .expect("traces must diverge")
+        .field
+        .expect("a field must differ");
+    assert_eq!(field.path, "return_addr");
+    assert_eq!(field.left, "0x00001004", "ARM state subtracts 4");
+    assert_eq!(field.right, "0x00001006", "Thumb state subtracts 2");
+}
+
+#[test]
+fn exception_saved_mode_is_compared() {
+    let left = parse_jsonl(
+        r#"{"type":"exception","kind":"irq","fault_pc":4096,"lr":4104,"cpsr":18,"spsr":19}"#,
+    )
+    .unwrap();
+    let right = parse_jsonl(
+        r#"{"type":"exception","kind":"irq","fault_pc":4096,"lr":4104,"cpsr":18,"spsr":18}"#,
+    )
+    .unwrap();
+    let report = diff_events(&left, &right, Domain::Arm);
+    let field = report
+        .divergence
+        .expect("traces must diverge")
+        .field
+        .expect("a field must differ");
+    assert_eq!(field.path, "saved_mode");
+    assert_eq!(field.left, "svc");
+    assert_eq!(field.right, "irq");
+}
+
+#[test]
+fn reset_mismatch_is_attached_to_the_next_action() {
+    let command = r#"{"type":"xbus_cmd","bytes":[16,0,2,0,0,0,1]}"#;
+    let left = parse_jsonl(&format!(
+        "{}\n{command}",
+        r#"{"type":"reset","kind":"clio_soft_reset"}"#
+    ))
+    .unwrap();
+    let right = parse_jsonl(&format!(
+        "{}\n{command}",
+        r#"{"type":"reset","kind":"clio_soft_reset_clear_dipir"}"#
+    ))
+    .unwrap();
+    let report = diff_events(&normalize(left), &normalize(right), Domain::Xbus);
+    let divergence = report.divergence.expect("traces must diverge");
+    assert_eq!(divergence.event, "xbus_cmd");
+    let field = divergence.field.expect("a field must differ");
+    assert_eq!(field.path, "state.last_reset");
+    assert_eq!(field.left, "clio_soft_reset");
+    assert_eq!(field.right, "clio_soft_reset_clear_dipir");
+}
+
+#[test]
+fn fifo_access_while_current_is_reported_as_a_violation() {
+    let trace = normalize(parse_jsonl_file(&fixture("trace/dipir_abort_left.jsonl")).unwrap());
+    let report = diff_events(&trace, &trace, Domain::Xbus);
+    assert!(report.is_equivalent(), "a violation is not a divergence");
+    assert_eq!(report.left_violations.len(), 1, "{report:?}");
+    assert_eq!(
+        report.left_violations[0].rule,
+        "fifo_access_while_dipir_current"
+    );
+    assert_eq!(report.left_violations[0].index, 0);
+}
+
+#[test]
+fn standalone_reply_is_a_violation() {
+    let events = parse_jsonl(r#"{"type":"xbus_reply","bytes":[1,2]}"#).unwrap();
+    let report = diff_events(&events, &events, Domain::Xbus);
+    assert!(report.is_equivalent());
+    assert_eq!(report.left_violations[0].rule, "reply_without_command");
+}

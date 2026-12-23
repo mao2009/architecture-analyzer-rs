@@ -21,6 +21,17 @@ human-readable summary, not a machine contract.
   and a READ sector count written to byte 4 instead of byte 6; the diff
   localizes each to the correct event.
 - `docs/trace-diff.md` documents the schema and algorithm.
+- Semantic alignment now pairs XBUS replies with the command they follow, so
+  a command and its response are diffed as one transaction, and ignores
+  `noise` events (timing, PRNG, host I/O) instead of letting them break FIFO
+  grouping or produce divergences.
+- MMIO alignment is by address, with direction compared as a field; MMIO
+  events render their decoded CLIO register (`clio.xbus_cmd_fifo`, ...).
+- Exception diff covers kind, fault PC, LR, preferred return address
+  (ARM/Thumb aware), CPSR mode, SPSR saved mode, and raw CPSR/SPSR.
+- Per-trace invariant findings (`fifo_access_while_dipir_current`,
+  `reply_without_command`) are included in the human and JSON reports without
+  changing the equivalence verdict.
 
 ### Issue #67 — analysis coverage visibility and external-process boundary
 
