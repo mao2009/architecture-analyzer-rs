@@ -1,0 +1,9 @@
+{"type":"dipir","dipir1":32768,"dipir2":0}
+{"type":"mmio","addr":54527360,"value":16,"width":4,"access":"write","pc":50350876}
+{"type":"mmio","addr":54527360,"value":0,"width":4,"access":"write","pc":50350876}
+{"type":"mmio","addr":54527360,"value":2,"width":4,"access":"write","pc":50350876}
+{"type":"mmio","addr":54527360,"value":0,"width":4,"access":"write","pc":50350876}
+{"type":"mmio","addr":54527360,"value":0,"width":4,"access":"write","pc":50350876}
+{"type":"mmio","addr":54527360,"value":0,"width":4,"access":"write","pc":50350876}
+{"type":"mmio","addr":54527360,"value":1,"width":4,"access":"write","pc":50350876}
+{"type":"exception","kind":"data_abort","fault_pc":50350876,"lr":50350884,"cpsr":1610612947}

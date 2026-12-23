@@ -7,6 +7,21 @@ human-readable summary, not a machine contract.
 
 ## [Unreleased]
 
+### Issue #72 — ARM/MMIO/XBUS trace analysis and cross-emulator diff
+
+- `trace-diff` CLI subcommand: compares two normalized JSONL traces by
+  semantic event alignment (not instruction count or timestamp) and reports
+  the first divergence with field, values, and context. Exit codes 0/1/2.
+- Normalized event model (`arm`, `mmio`, `xbus_cmd`, `xbus_reply`, `dipir`,
+  `reset`, `exception`); timing-only fields are ignored.
+- XBUS-aware normalization: seven FIFO command writes become one decoded
+  command (opcode/MSF/24-bit sector count), DIPIR transitions are folded,
+  and CLIO CSTAT reset writes become reset state.
+- Synthetic fixtures reproduce a FIFO access while DIPIR `CURRENT` is set
+  and a READ sector count written to byte 4 instead of byte 6; the diff
+  localizes each to the correct event.
+- `docs/trace-diff.md` documents the schema and algorithm.
+
 ### Issue #67 — analysis coverage visibility and external-process boundary
 
 - `rules.process_policy` (optional, additive in schema v1; absent =

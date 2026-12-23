@@ -30,6 +30,33 @@ enum Format {
     JsonReport,
 }
 
+/// Output format for `trace-diff`.
+#[derive(Debug, Clone, Copy, ValueEnum)]
+enum TraceFormat {
+    Human,
+    Json,
+}
+
+/// Comparison domain for `trace-diff`.
+#[derive(Debug, Clone, Copy, ValueEnum)]
+enum TraceDomainArg {
+    All,
+    Xbus,
+    Arm,
+    Mmio,
+}
+
+impl From<TraceDomainArg> for architecture_analyzer::trace::Domain {
+    fn from(value: TraceDomainArg) -> Self {
+        match value {
+            TraceDomainArg::All => Self::All,
+            TraceDomainArg::Xbus => Self::Xbus,
+            TraceDomainArg::Arm => Self::Arm,
+            TraceDomainArg::Mmio => Self::Mmio,
+        }
+    }
+}
+
 #[derive(Parser, Debug)]
 #[command(
     name = "cargo-architecture",
@@ -97,6 +124,19 @@ enum Commands {
         #[arg(long, default_value_t = false)]
         strict: bool,
     },
+    /// Compare two normalized trace JSONL files and report the first semantic divergence.
+    TraceDiff {
+        /// Left (baseline) trace.
+        #[arg(long)]
+        left: PathBuf,
+        /// Right (candidate) trace.
+        #[arg(long)]
+        right: PathBuf,
+        #[arg(long, value_enum, default_value = "xbus")]
+        domain: TraceDomainArg,
+        #[arg(long, value_enum, default_value = "human")]
+        format: TraceFormat,
+    },
 }
 
 fn main() -> ExitCode {
@@ -145,6 +185,12 @@ fn run(cli: Cli) -> Result<ExitCode, String> {
             format,
             strict,
         } => cmd_diff(&trusted, &candidate, format, strict),
+        Commands::TraceDiff {
+            left,
+            right,
+            domain,
+            format,
+        } => cmd_trace_diff(&left, &right, domain.into(), format),
     }
 }
 
@@ -1390,5 +1436,28 @@ fn cmd_diff(
         Ok(ExitCode::from(1))
     } else {
         Ok(ExitCode::SUCCESS)
+    }
+}
+
+fn cmd_trace_diff(
+    left: &Path,
+    right: &Path,
+    domain: architecture_analyzer::trace::Domain,
+    format: TraceFormat,
+) -> Result<ExitCode, String> {
+    let report = architecture_analyzer::trace::diff_files(left, right, domain)
+        .map_err(|error| error.to_string())?;
+    match format {
+        TraceFormat::Human => print!("{}", report.render_human()),
+        TraceFormat::Json => {
+            let rendered = serde_json::to_string_pretty(&report)
+                .map_err(|error| format!("cannot render trace diff: {error}"))?;
+            println!("{rendered}");
+        }
+    }
+    if report.is_equivalent() {
+        Ok(ExitCode::SUCCESS)
+    } else {
+        Ok(ExitCode::from(1))
     }
 }
